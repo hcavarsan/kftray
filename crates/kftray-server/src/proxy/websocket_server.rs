@@ -1219,10 +1219,12 @@ mod tests {
                 .unwrap();
         }
 
-        let ended = tokio::time::timeout(Duration::from_secs(3), server_handle).await;
+        let ended = tokio::time::timeout(Duration::from_secs(3), server_handle)
+            .await
+            .expect("relay still sending 3s after the app stopped reading");
         assert!(
-            ended.is_ok(),
-            "relay still sending 3s after the app stopped reading"
+            matches!(ended, Ok(Ok(()))),
+            "relay handler ended with {ended:?}"
         );
     }
 }
