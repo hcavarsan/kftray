@@ -7,7 +7,10 @@ use ratatui::crossterm::event::{
     KeyEvent,
     KeyModifiers,
 };
-use ratatui_explorer::Input;
+use ratatui_explorer::{
+    FileExplorer,
+    Input,
+};
 
 use crate::tui::input::App;
 use crate::tui::input::AppState;
@@ -89,6 +92,24 @@ pub fn show_error_popup(app: &mut App, message: String) {
     log::debug!("State changed to ShowErrorPopup");
 }
 
+fn show_folder_error(app: &mut App, error: std::io::Error) {
+    show_error_popup(app, format!("Cannot open folder: {error}"));
+}
+
+fn navigate(explorer: &mut FileExplorer, key_event: KeyEvent) -> std::io::Result<()> {
+    let selected = explorer
+        .files()
+        .get(explorer.selected_idx())
+        .map(|f| f.path.clone());
+    explorer
+        .handle(Input::from(&Event::Key(key_event)))
+        .inspect_err(|_| {
+            if let Some(selected) = selected {
+                let _ = explorer.set_working_file(selected);
+            }
+        })
+}
+
 pub async fn handle_import_file_explorer_input(
     app: &mut App, key: KeyCode, mode: DatabaseMode,
 ) -> Result<(), std::io::Error> {
@@ -99,8 +120,10 @@ pub async fn handle_import_file_explorer_input(
         return Ok(());
     }
 
-    app.import_file_explorer
-        .handle(Input::from(&Event::Key(key_event)))?;
+    if let Err(e) = navigate(&mut app.import_file_explorer, key_event) {
+        show_folder_error(app, e);
+        return Ok(());
+    }
 
     match key {
         KeyCode::Esc => close_import_file_explorer(app),
@@ -119,9 +142,9 @@ pub async fn handle_import_enter_key(
         .map(|f| f.path.clone())
     {
         if selected_path.is_dir() {
-            app.import_file_explorer
-                .set_cwd(selected_path.clone())
-                .unwrap();
+            if let Err(e) = app.import_file_explorer.set_cwd(selected_path) {
+                show_folder_error(app, e);
+            }
         } else if selected_path.extension().and_then(|s| s.to_str()) == Some("json") {
             handle_import(app, &selected_path, mode).await?;
         } else {
@@ -153,8 +176,10 @@ pub async fn handle_export_file_explorer_input(
         return Ok(());
     }
 
-    app.export_file_explorer
-        .handle(Input::from(&Event::Key(key_event)))?;
+    if let Err(e) = navigate(&mut app.export_file_explorer, key_event) {
+        show_folder_error(app, e);
+        return Ok(());
+    }
 
     match app.state {
         AppState::ShowInputPrompt => handle_export_input_prompt(app, key, mode).await?,
