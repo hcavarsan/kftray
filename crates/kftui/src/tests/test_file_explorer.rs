@@ -177,6 +177,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn export_enter_targets_the_folder_the_explorer_is_in() {
+        let root = tempfile::tempdir().unwrap();
+        let work = root.path().join("work");
+        std::fs::create_dir_all(work.join("sub")).unwrap();
+        std::fs::write(work.join("notes.txt"), "x").unwrap();
+        let mut app = App::new(test_logger_state());
+        app.state = AppState::ExportFileExplorerOpen;
+        app.export_file_explorer.set_cwd(&work).unwrap();
+
+        let mut targets = Vec::new();
+        for name in ["../", "sub", "notes.txt"] {
+            let idx = app
+                .export_file_explorer
+                .files()
+                .iter()
+                .position(|f| f.name.trim_end_matches('/') == name.trim_end_matches('/'))
+                .unwrap();
+            app.export_file_explorer.set_cwd(&work).unwrap();
+            for _ in 0..idx {
+                app.export_file_explorer
+                    .handle(ratatui_explorer::Input::Down)
+                    .unwrap();
+            }
+            app.state = AppState::ExportFileExplorerOpen;
+            app.selected_file_path = None;
+            handle_export_enter_key(&mut app).await.unwrap();
+            let prompting = app.state == AppState::ShowInputPrompt;
+            targets.push((prompting, app.selected_file_path.clone()));
+        }
+
+        assert_eq!(
+            targets,
+            vec![
+                (true, Some(work.clone())),
+                (true, Some(work.join("sub"))),
+                (true, Some(work.clone())),
+            ]
+        );
+    }
+
+    #[tokio::test]
     async fn test_handle_file_selection_key() {
         let mut app = setup_file_explorer_app();
 

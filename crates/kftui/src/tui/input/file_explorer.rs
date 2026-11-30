@@ -60,17 +60,20 @@ pub async fn handle_import(
 pub async fn handle_export(
     app: &mut App, export_path: &Path, mode: DatabaseMode,
 ) -> Result<(), std::io::Error> {
-    log::debug!("Starting export of configs to file: {export_path:?}");
+    log::debug!(
+        "Starting export of configs to file: {}",
+        export_path.display()
+    );
 
     match export_configs_to_file(export_path, mode).await {
         Ok(_) => {
             log::debug!("Export successful");
 
-            show_confirmation_popup(app, format!("Export successful: {export_path:?}"));
+            show_confirmation_popup(app, format!("Export successful: {}", export_path.display()));
         }
         Err(e) => {
             log::error!("Export failed: {e}");
-            show_error_popup(app, format!("Export failed: {e:?}"));
+            show_error_popup(app, format!("Export failed: {e}"));
         }
     }
     Ok(())
@@ -167,22 +170,16 @@ pub async fn handle_export_file_explorer_input(
 }
 
 pub async fn handle_export_enter_key(app: &mut App) -> Result<(), std::io::Error> {
-    if let Some(selected_file) = app
-        .export_file_explorer
+    let explorer = &app.export_file_explorer;
+    let cwd = explorer.cwd().to_path_buf();
+    let target = explorer
         .files()
-        .get(app.export_file_explorer.selected_idx())
-    {
-        let selected_path = selected_file.path.clone();
-        log::debug!("Selected path: {selected_path:?}");
-
-        if selected_file.is_dir {
-            log::debug!("Changed working directory to: {selected_path:?}");
-            app.selected_file_path = Some(selected_path.clone());
-            app.state = AppState::ShowInputPrompt;
-        }
-    } else {
-        log::warn!("No file selected");
-    }
+        .get(explorer.selected_idx())
+        .filter(|f| f.is_dir && Some(f.path.as_path()) != cwd.parent())
+        .map_or(cwd.clone(), |f| f.path.clone());
+    log::debug!("Export folder: {}", target.display());
+    app.selected_file_path = Some(target);
+    app.state = AppState::ShowInputPrompt;
     Ok(())
 }
 
