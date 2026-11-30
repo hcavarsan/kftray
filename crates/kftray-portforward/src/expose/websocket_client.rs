@@ -350,6 +350,7 @@ impl WebSocketTunnelClient {
         let target = Arc::new(self.clone());
         let mut requests = JoinSet::new();
         let mut request_tasks: HashMap<String, tokio::task::AbortHandle> = HashMap::new();
+        let mut request_ids: HashMap<tokio::task::Id, String> = HashMap::new();
         let mut streams = StreamRoutes::new();
         let (outgoing_tx, mut outgoing_rx) = mpsc::unbounded_channel::<TunnelMessage>();
 
@@ -358,11 +359,15 @@ impl WebSocketTunnelClient {
                 Some(joined) = requests.join_next_with_id(), if !requests.is_empty() => {
                     let (response_msg, upgraded) = match joined {
                         Ok((task, reply)) => {
-                            request_tasks.retain(|_, handle| handle.id() != task);
+                            if let Some(id) = request_ids.remove(&task) {
+                                request_tasks.remove(&id);
+                            }
                             reply
                         }
                         Err(e) => {
-                            request_tasks.retain(|_, handle| handle.id() != e.id());
+                            if let Some(id) = request_ids.remove(&e.id()) {
+                                request_tasks.remove(&id);
+                            }
                             if !e.is_cancelled() {
                                 error!("Request task failed: {}", e);
                             }
@@ -441,6 +446,7 @@ impl WebSocketTunnelClient {
                                 )
                                 .await
                         });
+                        request_ids.insert(task.id(), id_for_cancel.clone());
                         request_tasks.insert(id_for_cancel, task);
                     }
                     Ok(TunnelMessage::StreamOpen { id }) => {
@@ -495,6 +501,7 @@ impl WebSocketTunnelClient {
                         if let Some(task) = request_tasks.remove(&id) {
                             task.abort();
                         }
+                        streams.remove(&id);
                     }
                     Ok(TunnelMessage::Ping) => {
                         debug!("Received ping, sending pong");
