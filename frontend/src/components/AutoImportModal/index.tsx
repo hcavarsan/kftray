@@ -30,7 +30,10 @@ import {
 } from '@/hooks/useKubeconfigPicker'
 import type { StringOption } from '@/types'
 
-import { importAnnotatedServices } from './importAnnotatedServices'
+import {
+  type AutoImportRequest,
+  importAnnotatedServices,
+} from './importAnnotatedServices'
 
 interface AutoImportModalProps {
   onClose: () => void
@@ -80,20 +83,13 @@ export function AutoImportModal({ onClose }: AutoImportModalProps) {
   })
 
   const importMutation = useMutation({
-    mutationFn: (contextName: string) =>
-      importAnnotatedServices({
-        contextName,
-        kubeconfigPath: kubeConfig,
-        namespace,
-        aliasAsDomain,
-        autoLoopback: enableAutoLoopback,
-      }),
-    onSuccess: (imported: number) => {
-      if (imported === 0) {
+    mutationFn: importAnnotatedServices,
+    onSuccess: (found: number, request: AutoImportRequest) => {
+      if (found === 0) {
         toaster.warning({
           title: 'Nothing imported',
-          description: namespace.trim()
-            ? `No annotated services found in ${namespace.trim()}.`
+          description: request.namespace.trim()
+            ? `No annotated services found in ${request.namespace.trim()}.`
             : 'No annotated services found.',
           duration: 5000,
         })
@@ -104,7 +100,7 @@ export function AutoImportModal({ onClose }: AutoImportModalProps) {
       queryClient.invalidateQueries({ queryKey: allHttpLogsEnabledQueryKey })
       toaster.success({
         title: 'Success',
-        description: `Imported ${imported} configs.`,
+        description: `Imported configs from ${found} annotated services.`,
         duration: 1000,
       })
       onClose()
@@ -128,7 +124,13 @@ export function AutoImportModal({ onClose }: AutoImportModalProps) {
       return
     }
 
-    importMutation.mutate(selectedContext.value)
+    importMutation.mutate({
+      contextName: selectedContext.value,
+      kubeconfigPath: kubeConfig,
+      namespace,
+      aliasAsDomain,
+      autoLoopback: enableAutoLoopback,
+    })
   }
 
   const kubeconfigButtonProps = (active: boolean) => ({
