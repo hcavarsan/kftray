@@ -63,6 +63,7 @@ impl UdpProxy {
         &self, mut tcp_stream: TcpStream, config: &ProxyConfig,
     ) -> Result<(), ProxyError> {
         let udp_socket = self.create_udp_socket(config).await?;
+        tcp_stream.set_nodelay(true)?;
         let (mut reader, writer) = tcp_stream.split();
         let writer = Mutex::new(writer);
 
@@ -335,6 +336,31 @@ mod tests {
         assert_eq!(response, test_data);
 
         // Cleanup
+        shutdown.notify_one();
+        echo_server.shutdown();
+    }
+
+    #[tokio::test]
+    async fn a_reply_is_not_held_back_behind_its_length() {
+        let (echo_server, shutdown, proxy_addr) = setup_proxy().await;
+        let mut stream = TcpStream::connect(proxy_addr).await.unwrap();
+        stream.set_nodelay(true).unwrap();
+
+        let started = std::time::Instant::now();
+        for _ in 0..10 {
+            let response =
+                tokio::time::timeout(TEST_TIMEOUT, send_udp_packet(&mut stream, &[7u8; 100]))
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(response, [7u8; 100]);
+        }
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < Duration::from_millis(200),
+            "10 round trips took {elapsed:?}"
+        );
         shutdown.notify_one();
         echo_server.shutdown();
     }
