@@ -1024,18 +1024,20 @@ impl PortForwarder {
 
         let tls_acceptor = listener_config.tls_acceptor;
         let state_mode = listener_config.state_mode;
-        let handle = tokio::spawn(async move {
+        let handle = tokio::spawn(stop_forward_if_listener_fails(
             self.handle_tcp_listener(
                 listener,
                 config_id,
                 workload_type,
                 port,
-                cancellation_token,
+                cancellation_token.clone(),
                 tls_acceptor,
                 state_mode,
-            )
-            .await
-        });
+            ),
+            config_id,
+            state_mode.unwrap_or_default(),
+            cancellation_token,
+        ));
 
         Ok((port, handle))
     }
@@ -1233,6 +1235,26 @@ impl crate::kube::udp_forwarder::UdpUpstream for ForwarderUpstream {
     fn on_session_traffic(&self) {
         self.failures.reset();
     }
+}
+
+async fn stop_forward_if_listener_fails(
+    listener: impl Future<Output = anyhow::Result<()>>, config_id: i64, mode: DatabaseMode,
+    cancellation_token: CancellationToken,
+) -> anyhow::Result<()> {
+    let result = listener.await;
+    if let Err(listener_error) = &result
+        && !cancellation_token.is_cancelled()
+    {
+        error!("TCP listener of config {config_id} failed, stopping the forward: {listener_error}");
+        let owner = tokio::task::id();
+        tokio::spawn(async move {
+            if let Err(error) = crate::kube::stop::stop_failed_forward(config_id, owner, mode).await
+            {
+                error!("Failed to clean up config {config_id} after its listener failed: {error}");
+            }
+        });
+    }
+    result
 }
 
 fn spawn_udp_forward_owner(
@@ -2702,5 +2724,66 @@ mod tests {
         errors.failed("pod web-0 is not ready".to_owned()).await;
 
         assert_eq!(last_error_of(id).await, None);
+    }
+
+    async fn is_running(config_id: i64) -> bool {
+        kftray_commons::utils::config_state::read_config_states_with_mode(DatabaseMode::Memory)
+            .await
+            .unwrap()
+            .into_iter()
+            .any(|state| state.config_id == config_id && state.is_running)
+    }
+
+    async fn listener_that_fails_after_registration(cancel_before_failing: bool) -> (bool, bool) {
+        use crate::port_forward::CHILD_PROCESSES;
+        use crate::port_forward::PortForwardProcess;
+
+        let id = running_config().await;
+        let token = CancellationToken::new();
+        let (fail, failed) = tokio::sync::oneshot::channel::<()>();
+        let listener = async move {
+            let _ = failed.await;
+            Err(anyhow::anyhow!("Too many open files (os error 24)"))
+        };
+        let handle = tokio::spawn(stop_forward_if_listener_fails(
+            listener,
+            id,
+            DatabaseMode::Memory,
+            token.clone(),
+        ));
+        CHILD_PROCESSES.insert(
+            id,
+            PortForwardProcess::with_token(handle, id.to_string(), token.clone()),
+        );
+        if cancel_before_failing {
+            token.cancel();
+        }
+        fail.send(()).unwrap();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while CHILD_PROCESSES.contains_key(&id) && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let registered = CHILD_PROCESSES.remove(&id).is_some();
+        (registered, is_running(id).await)
+    }
+
+    #[tokio::test]
+    async fn a_tcp_listener_that_fails_stops_its_forward() {
+        let _db = kftray_commons::test_utils::test_db().await;
+
+        let outcome = listener_that_fails_after_registration(false).await;
+
+        assert_eq!(outcome, (false, false));
+    }
+
+    #[tokio::test]
+    async fn a_tcp_listener_ending_after_cancel_leaves_the_stop_to_its_caller() {
+        let _db = kftray_commons::test_utils::test_db().await;
+
+        let outcome = listener_that_fails_after_registration(true).await;
+
+        assert_eq!(outcome, (true, true));
     }
 }
