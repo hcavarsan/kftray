@@ -88,7 +88,7 @@ function PortForwardRowComponent({
   const inspectLogs = useMutation({
     mutationFn: (logFileName: string) =>
       invoke('open_log_file', { logFileName }),
-    meta: { errorToast: { title: 'Error opening log file', duration: 1000 } },
+    meta: { errorToast: { title: 'Error opening log file', duration: 5000 } },
   })
 
   const openUrl = useMutation({
