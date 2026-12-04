@@ -81,6 +81,9 @@ pub enum TunnelMessage {
         id: String,
         bytes: usize,
     },
+    RequestCancel {
+        id: String,
+    },
     Ping,
     Pong,
     Error {
