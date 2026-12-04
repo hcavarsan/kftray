@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::error::Error as _;
 use std::io::Write as _;
 use std::sync::Arc;
 
@@ -18,6 +19,7 @@ use hyper::{
     StatusCode,
     Uri,
 };
+use hyper_openssl::client::legacy::HttpsConnector;
 use hyper_util::client::legacy::Client as LegacyClient;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::{
@@ -27,6 +29,7 @@ use hyper_util::rt::{
 use kftray_commons::models::http_logs_config_model::HttpLogsConfig;
 use kftray_commons::models::tunnel_protocol::{
     HALF_CLOSE_HEADER,
+    MAX_MESSAGE_SIZE,
     STREAM_WINDOW,
     TCP_MODE_PATH,
     TUNNEL_MODE_HEADER,
@@ -40,6 +43,10 @@ use log::{
     error,
     info,
     warn,
+};
+use openssl::ssl::{
+    SslConnector,
+    SslMethod,
 };
 use tokio::io::{
     AsyncRead,
@@ -57,12 +64,13 @@ use tokio::sync::{
 };
 use tokio::task::JoinSet;
 use tokio_tungstenite::{
-    connect_async,
+    connect_async_with_config,
     tungstenite::{
         Error as WsError,
         Message,
         client::IntoClientRequest,
         http::HeaderValue,
+        protocol::WebSocketConfig,
     },
 };
 
@@ -142,6 +150,8 @@ pub struct WebSocketTunnelClient {
     local_service_address: String,
     local_service_port: u16,
     carries_tcp: bool,
+    local_https: bool,
+    local_ca_cert: Option<String>,
     http_logs: Option<Arc<ExposeHttpLogs>>,
 }
 
@@ -154,6 +164,8 @@ impl WebSocketTunnelClient {
             local_service_address,
             local_service_port,
             carries_tcp: false,
+            local_https: false,
+            local_ca_cert: None,
             http_logs: None,
         }
     }
@@ -162,6 +174,33 @@ impl WebSocketTunnelClient {
     pub fn carrying_tcp(mut self, carries_tcp: bool) -> Self {
         self.carries_tcp = carries_tcp;
         self
+    }
+
+    pub fn local_https(mut self, https: bool, ca_cert: Option<String>) -> Self {
+        self.local_https = https;
+        self.local_ca_cert = ca_cert;
+        self
+    }
+
+    fn local_client(
+        &self,
+    ) -> Result<LegacyClient<HttpsConnector<HttpConnector>, Full<Bytes>>, String> {
+        let mut http_connector = HttpConnector::new();
+        http_connector.enforce_http(false);
+        http_connector.set_nodelay(true);
+        http_connector.set_keepalive(Some(std::time::Duration::from_secs(30)));
+        let mut tls = SslConnector::builder(SslMethod::tls())
+            .map_err(|e| format!("Failed to set up TLS for the local app: {e}"))?;
+        if self.local_https
+            && let Some(ca_cert) = &self.local_ca_cert
+        {
+            tls.set_ca_file(ca_cert).map_err(|e| {
+                format!("Failed to load the local app CA certificate {ca_cert}: {e}")
+            })?;
+        }
+        let connector = HttpsConnector::with_connector(http_connector, tls)
+            .map_err(|e| format!("Failed to set up TLS for the local app: {e}"))?;
+        Ok(LegacyClient::builder(TokioExecutor::new()).build(connector))
     }
 
     pub fn with_http_logs(mut self, config_id: i64, mode: DatabaseMode) -> Self {
@@ -281,13 +320,26 @@ impl WebSocketTunnelClient {
         &self, ws_url: &str, ready: &mut Option<oneshot::Sender<Result<(), String>>>,
         connected: &mut bool,
     ) -> Result<(), String> {
+        let http_client = match self.local_client() {
+            Ok(client) => client,
+            Err(message) => {
+                if let Some(ready) = ready.take() {
+                    let _ = ready.send(Err(message.clone()));
+                }
+                return Err(message);
+            }
+        };
         let mut request = ws_url
             .into_client_request()
             .map_err(|e| format!("Invalid tunnel URL {ws_url}: {e}"))?;
         request
             .headers_mut()
             .insert(HALF_CLOSE_HEADER, HeaderValue::from_static("1"));
-        let (ws_stream, response) = match connect_async(request).await {
+        let config = WebSocketConfig::default()
+            .max_message_size(Some(MAX_MESSAGE_SIZE))
+            .max_frame_size(Some(MAX_MESSAGE_SIZE));
+        let connection = connect_async_with_config(request, Some(config), false).await;
+        let (ws_stream, response) = match connection {
             Ok(connection) => connection,
             Err(error) => {
                 let message = format!("Failed to connect to WebSocket: {error}");
@@ -336,23 +388,30 @@ impl WebSocketTunnelClient {
 
         let (mut ws_write, mut ws_read) = ws_stream.split();
 
-        let mut http_connector = HttpConnector::new();
-        http_connector.set_nodelay(true);
-        http_connector.set_keepalive(Some(std::time::Duration::from_secs(30)));
-        let http_client = LegacyClient::builder(TokioExecutor::new()).build(http_connector);
-
         let target = Arc::new(self.clone());
         let mut requests = JoinSet::new();
+        let mut request_tasks: HashMap<String, tokio::task::AbortHandle> = HashMap::new();
+        let mut request_ids: HashMap<tokio::task::Id, String> = HashMap::new();
         let mut streams = StreamRoutes::new();
         let (outgoing_tx, mut outgoing_rx) = mpsc::unbounded_channel::<TunnelMessage>();
 
         loop {
             let msg = tokio::select! {
-                Some(joined) = requests.join_next(), if !requests.is_empty() => {
+                Some(joined) = requests.join_next_with_id(), if !requests.is_empty() => {
                     let (response_msg, upgraded) = match joined {
-                        Ok(reply) => reply,
+                        Ok((task, reply)) => {
+                            if let Some(id) = request_ids.remove(&task) {
+                                request_tasks.remove(&id);
+                            }
+                            reply
+                        }
                         Err(e) => {
-                            error!("Request task failed: {}", e);
+                            if let Some(id) = request_ids.remove(&e.id()) {
+                                request_tasks.remove(&id);
+                            }
+                            if !e.is_cancelled() {
+                                error!("Request task failed: {}", e);
+                            }
                             continue;
                         }
                     };
@@ -380,7 +439,7 @@ impl WebSocketTunnelClient {
                     if let TunnelMessage::StreamClose { id } = &outgoing {
                         streams.remove(id);
                     }
-                    match outgoing.serialize() {
+                    match outgoing.serialize().and_then(|data| fit_message(&outgoing, data)) {
                         Ok(data) => {
                             if let Err(e) = ws_write.send(Message::Binary(data.into())).await {
                                 error!("Failed to send response through WebSocket: {}", e);
@@ -414,7 +473,8 @@ impl WebSocketTunnelClient {
 
                         let target = Arc::clone(&target);
                         let http_client = http_client.clone();
-                        requests.spawn(async move {
+                        let id_for_cancel = id.clone();
+                        let task = requests.spawn(async move {
                             target
                                 .forward_to_local_service(
                                     &http_client,
@@ -427,6 +487,8 @@ impl WebSocketTunnelClient {
                                 )
                                 .await
                         });
+                        request_ids.insert(task.id(), id_for_cancel.clone());
+                        request_tasks.insert(id_for_cancel, task);
                     }
                     Ok(TunnelMessage::StreamOpen { id }) => {
                         let (to_local_rx, credit) = add_stream(&mut streams, id.clone());
@@ -476,6 +538,12 @@ impl WebSocketTunnelClient {
                     Ok(TunnelMessage::StreamClose { id }) => {
                         streams.remove(&id);
                     }
+                    Ok(TunnelMessage::RequestCancel { id }) => {
+                        if let Some(task) = request_tasks.remove(&id) {
+                            task.abort();
+                        }
+                        streams.remove(&id);
+                    }
                     Ok(TunnelMessage::Ping) => {
                         debug!("Received ping, sending pong");
                         let pong = TunnelMessage::Pong;
@@ -510,12 +578,16 @@ impl WebSocketTunnelClient {
 
     #[allow(clippy::too_many_arguments)]
     async fn forward_to_local_service(
-        &self, http_client: &LegacyClient<HttpConnector, Full<Bytes>>, request_id: String,
-        method: String, path: String, headers: Vec<(String, String)>, body: Vec<u8>, upgrade: bool,
+        &self, http_client: &LegacyClient<HttpsConnector<HttpConnector>, Full<Bytes>>,
+        request_id: String, method: String, path: String, headers: Vec<(String, String)>,
+        body: Vec<u8>, upgrade: bool,
     ) -> (TunnelMessage, Option<Upgraded>) {
         let uri_str = format!(
-            "http://{}:{}{}",
-            self.local_service_address, self.local_service_port, path
+            "{}://{}:{}{}",
+            if self.local_https { "https" } else { "http" },
+            self.local_service_address,
+            self.local_service_port,
+            path
         );
         debug!(
             "Forwarding {} {} to local service at {}",
@@ -666,8 +738,12 @@ impl WebSocketTunnelClient {
                     self.local_service_port, uri_str, e
                 );
                 let message = format!(
-                    "Failed to connect to local service at localhost:{}: {}",
-                    self.local_service_port, e
+                    "Failed to connect to local service at localhost:{}: {}{}",
+                    self.local_service_port,
+                    e,
+                    e.source()
+                        .map(|cause| format!(": {cause}"))
+                        .unwrap_or_default()
                 );
                 (
                     TunnelMessage::Error {
@@ -678,6 +754,23 @@ impl WebSocketTunnelClient {
                 )
             }
         }
+    }
+}
+
+fn fit_message(message: &TunnelMessage, data: Vec<u8>) -> Result<Vec<u8>, serde_json::Error> {
+    match message {
+        TunnelMessage::HttpResponse { id, .. } if data.len() > MAX_MESSAGE_SIZE => {
+            warn!(
+                "Response {id} is {} bytes on the tunnel, over the {MAX_MESSAGE_SIZE} byte limit",
+                data.len()
+            );
+            TunnelMessage::Error {
+                id: Some(id.clone()),
+                message: "response body too large for the tunnel".to_owned(),
+            }
+            .serialize()
+        }
+        _ => Ok(data),
     }
 }
 
@@ -923,10 +1016,6 @@ mod tests {
 
     #[tokio::test]
     async fn forwards_the_request_without_a_disposable_tcp_probe() {
-        use http_body_util::Full;
-        use hyper::body::Bytes;
-        use hyper_util::client::legacy::Client;
-        use hyper_util::rt::TokioExecutor;
         use tokio::io::AsyncReadExt;
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -935,7 +1024,7 @@ mod tests {
             "127.0.0.1".to_owned(),
             listener.local_addr().unwrap().port(),
         );
-        let http_client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
+        let http_client = client.local_client().unwrap();
         let server = tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.unwrap();
             let mut request = Vec::new();
@@ -977,10 +1066,6 @@ mod tests {
 
     #[tokio::test]
     async fn forwards_a_webdav_method_to_the_local_app() {
-        use http_body_util::Full;
-        use hyper::body::Bytes;
-        use hyper_util::client::legacy::Client;
-        use hyper_util::rt::TokioExecutor;
         use tokio::io::AsyncReadExt;
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -989,7 +1074,7 @@ mod tests {
             "127.0.0.1".to_owned(),
             listener.local_addr().unwrap().port(),
         );
-        let http_client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
+        let http_client = client.local_client().unwrap();
         let server = tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.unwrap();
             let mut request = Vec::new();
@@ -1026,10 +1111,6 @@ mod tests {
 
     #[tokio::test]
     async fn repeated_headers_keep_every_value() {
-        use http_body_util::Full;
-        use hyper::body::Bytes;
-        use hyper_util::client::legacy::Client;
-        use hyper_util::rt::TokioExecutor;
         use tokio::io::AsyncReadExt;
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1038,7 +1119,7 @@ mod tests {
             "127.0.0.1".to_owned(),
             listener.local_addr().unwrap().port(),
         );
-        let http_client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
+        let http_client = client.local_client().unwrap();
         let server = tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.unwrap();
             let mut request = Vec::new();
@@ -1093,10 +1174,6 @@ mod tests {
 
     #[tokio::test]
     async fn non_ascii_response_header_crosses_the_tunnel() {
-        use http_body_util::Full;
-        use hyper::body::Bytes;
-        use hyper_util::client::legacy::Client;
-        use hyper_util::rt::TokioExecutor;
         use tokio::io::AsyncReadExt;
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1105,7 +1182,7 @@ mod tests {
             "127.0.0.1".to_owned(),
             listener.local_addr().unwrap().port(),
         );
-        let http_client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
+        let http_client = client.local_client().unwrap();
         let server = tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.unwrap();
             let mut request = Vec::new();
@@ -1403,18 +1480,31 @@ mod tests {
         Relay,
         tokio_util::task::AbortOnDropHandle<Result<(), String>>,
     ) {
+        connect_relay_with(|ws_port| {
+            WebSocketTunnelClient::new(ws_port, "127.0.0.1".to_owned(), app_port)
+        })
+        .await
+    }
+
+    async fn connect_relay_with(
+        client_for: impl FnOnce(u16) -> WebSocketTunnelClient,
+    ) -> (
+        Relay,
+        tokio_util::task::AbortOnDropHandle<Result<(), String>>,
+    ) {
         let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let client = WebSocketTunnelClient::new(
-            ws_listener.local_addr().unwrap().port(),
-            "127.0.0.1".to_owned(),
-            app_port,
-        );
+        let client = client_for(ws_listener.local_addr().unwrap().port());
         let (ready_tx, ready_rx) = oneshot::channel();
         let task = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
             client.start(ready_tx).await
         }));
         let (socket, _) = ws_listener.accept().await.unwrap();
-        let ws = tokio_tungstenite::accept_async(socket).await.unwrap();
+        let config = super::WebSocketConfig::default()
+            .max_message_size(Some(super::MAX_MESSAGE_SIZE))
+            .max_frame_size(Some(super::MAX_MESSAGE_SIZE));
+        let ws = tokio_tungstenite::accept_async_with_config(socket, Some(config))
+            .await
+            .unwrap();
         ready_rx.await.unwrap().unwrap();
         (ws, task)
     }
@@ -1554,6 +1644,275 @@ mod tests {
             other => panic!("expected a plain response, got {other:?}"),
         }
         assert_quiet(&mut relay).await;
+    }
+
+    async fn https_app(names: Vec<String>) -> (u16, tempfile::NamedTempFile) {
+        use std::sync::Arc;
+
+        use tokio::io::AsyncReadExt;
+
+        crate::ssl::ensure_crypto_provider_installed();
+        let issued = rcgen::generate_simple_self_signed(names).unwrap();
+        let ca = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(ca.path(), issued.cert.pem()).unwrap();
+        let server = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![issued.cert.der().clone()],
+                rustls::pki_types::PrivatePkcs8KeyDer::from(issued.signing_key.serialize_der())
+                    .into(),
+            )
+            .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server));
+        let app = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = app.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let (socket, _) = app.accept().await.unwrap();
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    let Ok(mut tls) = acceptor.accept(socket).await else {
+                        return;
+                    };
+                    let mut request = Vec::new();
+                    let mut chunk = [0; 1024];
+                    while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                        let read = tls.read(&mut chunk).await.unwrap();
+                        if read == 0 {
+                            return;
+                        }
+                        request.extend_from_slice(&chunk[..read]);
+                    }
+                    tls.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 6\r\n\r\nsecure")
+                        .await
+                        .unwrap();
+                    tls.shutdown().await.unwrap();
+                });
+            }
+        });
+        (port, ca)
+    }
+
+    async fn https_reply(
+        address: &str, port: u16, ca: Option<&tempfile::NamedTempFile>,
+    ) -> super::TunnelMessage {
+        let ca = ca.map(|ca| ca.path().to_string_lossy().into_owned());
+        let (mut relay, _task) = connect_relay_with(|ws_port| {
+            WebSocketTunnelClient::new(ws_port, address.to_owned(), port).local_https(true, ca)
+        })
+        .await;
+        send(
+            &mut relay,
+            super::TunnelMessage::HttpRequest {
+                id: "tls".to_owned(),
+                method: "GET".to_owned(),
+                path: "/".to_owned(),
+                headers: Vec::new(),
+                body: Vec::new(),
+                upgrade: false,
+                flow_control: false,
+            },
+        )
+        .await;
+        recv(&mut relay).await
+    }
+
+    #[tokio::test]
+    async fn https_local_app_trusted_through_the_supplied_ca_answers() {
+        let (port, ca) = https_app(vec!["127.0.0.1".to_owned()]).await;
+
+        match https_reply("127.0.0.1", port, Some(&ca)).await {
+            super::TunnelMessage::HttpResponse { status, body, .. } => {
+                assert_eq!(status, 200);
+                assert_eq!(body, b"secure");
+            }
+            other => panic!("expected the local app's response, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn https_local_app_with_an_untrusted_certificate_is_refused() {
+        let (port, _ca) = https_app(vec!["127.0.0.1".to_owned()]).await;
+
+        match https_reply("127.0.0.1", port, None).await {
+            super::TunnelMessage::Error { message, .. } => {
+                assert!(message.contains("certificate verify failed"), "{message}");
+            }
+            other => panic!("expected a certificate error, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn https_local_app_whose_certificate_names_another_host_is_refused() {
+        let (port, ca) = https_app(vec!["app.internal".to_owned()]).await;
+
+        match https_reply("localhost", port, Some(&ca)).await {
+            super::TunnelMessage::Error { message, .. } => {
+                assert!(message.contains("hostname mismatch"), "{message}");
+            }
+            other => panic!("expected a hostname error, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn unreadable_ca_file_fails_startup_naming_the_file() {
+        let client = WebSocketTunnelClient::new(9, "127.0.0.1".to_owned(), 8443)
+            .local_https(true, Some("/missing/ca.pem".to_owned()));
+        let (ready_tx, ready_rx) = oneshot::channel();
+        let _task = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+            client.start(ready_tx).await
+        }));
+
+        let error = ready_rx.await.unwrap().unwrap_err();
+        assert!(error.contains("/missing/ca.pem"), "{error}");
+    }
+
+    async fn sized_body_app() -> u16 {
+        use tokio::io::AsyncReadExt;
+
+        let app = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = app.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = app.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let mut head = Vec::new();
+                    while !head.ends_with(b"\r\n\r\n") {
+                        head.push(socket.read_u8().await.unwrap());
+                    }
+                    let head = String::from_utf8(head).unwrap();
+                    let size: usize = head.split(' ').nth(1).unwrap()[1..].parse().unwrap();
+                    let mut reply =
+                        format!("HTTP/1.1 200 OK\r\nContent-Length: {size}\r\n\r\n").into_bytes();
+                    reply.resize(reply.len() + size, b'a');
+                    socket.write_all(&reply).await.unwrap();
+                });
+            }
+        });
+        port
+    }
+
+    fn get_request(id: &str, path: String) -> super::TunnelMessage {
+        super::TunnelMessage::HttpRequest {
+            id: id.to_owned(),
+            method: "GET".to_owned(),
+            path,
+            headers: Vec::new(),
+            body: Vec::new(),
+            upgrade: false,
+            flow_control: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn response_over_the_default_frame_limit_reaches_the_relay() {
+        let (mut relay, _task) = connect_relay(sized_body_app().await).await;
+        let size = 6 << 20;
+
+        send(&mut relay, get_request("big", format!("/{size}"))).await;
+        match recv(&mut relay).await {
+            super::TunnelMessage::HttpResponse {
+                id, status, body, ..
+            } => {
+                assert_eq!(id, "big");
+                assert_eq!(status, 200);
+                assert_eq!(body.len(), size);
+            }
+            other => panic!("expected the big response, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn response_over_the_message_limit_fails_alone() {
+        let (mut relay, _task) = connect_relay(sized_body_app().await).await;
+
+        let size = super::MAX_MESSAGE_SIZE / 3 + 1;
+        send(&mut relay, get_request("huge", format!("/{size}"))).await;
+        match recv(&mut relay).await {
+            super::TunnelMessage::Error { id, message } => {
+                assert_eq!(id.as_deref(), Some("huge"));
+                assert!(message.contains("too large"), "{message}");
+            }
+            other => panic!("expected a too large error, got {other:?}"),
+        }
+
+        send(&mut relay, get_request("small", "/2".to_owned())).await;
+        match recv(&mut relay).await {
+            super::TunnelMessage::HttpResponse { id, body, .. } => {
+                assert_eq!(id, "small");
+                assert_eq!(body, b"aa");
+            }
+            other => panic!("expected the small response, got {other:?}"),
+        }
+    }
+
+    async fn body_length_app() -> u16 {
+        use tokio::io::AsyncReadExt;
+
+        let app = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = app.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = app.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let mut head = Vec::new();
+                    while !head.ends_with(b"\r\n\r\n") {
+                        head.push(socket.read_u8().await.unwrap());
+                    }
+                    let head = String::from_utf8(head).unwrap().to_ascii_lowercase();
+                    let length: usize = head
+                        .lines()
+                        .find_map(|line| line.strip_prefix("content-length: "))
+                        .map_or(0, |value| value.trim().parse().unwrap());
+                    let mut body = vec![0u8; length];
+                    socket.read_exact(&mut body).await.unwrap();
+                    let received = body
+                        .iter()
+                        .filter(|byte| **byte == b'a')
+                        .count()
+                        .to_string();
+                    let reply = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{received}",
+                        received.len()
+                    );
+                    socket.write_all(reply.as_bytes()).await.unwrap();
+                });
+            }
+        });
+        port
+    }
+
+    #[tokio::test]
+    async fn upload_over_the_default_frame_limit_reaches_the_local_app() {
+        let (mut relay, _task) = connect_relay(body_length_app().await).await;
+        let size = 6 << 20;
+        let upload = |id: &str, body: Vec<u8>| super::TunnelMessage::HttpRequest {
+            id: id.to_owned(),
+            method: "POST".to_owned(),
+            path: "/upload".to_owned(),
+            headers: Vec::new(),
+            body,
+            upgrade: false,
+            flow_control: false,
+        };
+
+        send(&mut relay, upload("big", vec![b'a'; size])).await;
+        match recv(&mut relay).await {
+            super::TunnelMessage::HttpResponse { id, body, .. } => {
+                assert_eq!(id, "big");
+                assert_eq!(body, size.to_string().into_bytes());
+            }
+            other => panic!("expected the upload to reach the app, got {other:?}"),
+        }
+
+        send(&mut relay, upload("small", b"aa".to_vec())).await;
+        match recv(&mut relay).await {
+            super::TunnelMessage::HttpResponse { id, body, .. } => {
+                assert_eq!(id, "small");
+                assert_eq!(body, b"2");
+            }
+            other => panic!("expected the small upload to reach the app, got {other:?}"),
+        }
     }
 
     #[tokio::test]
@@ -2249,9 +2608,7 @@ mod tests {
             .with_http_logs(config_id, mode);
         let logs = client.http_logs.as_ref().unwrap();
         logs.sync().await;
-        let http =
-            hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new())
-                .build_http::<http_body_util::Full<bytes::Bytes>>();
+        let http = client.local_client().unwrap();
         let path = dir
             .path()
             .join("http_logs")
@@ -2347,5 +2704,70 @@ mod tests {
             }
         }
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_request_stops_reading_the_local_app() {
+        use std::sync::Arc;
+        use std::sync::atomic::{
+            AtomicUsize,
+            Ordering,
+        };
+
+        use tokio::io::AsyncReadExt;
+
+        let written = Arc::new(AtomicUsize::new(0));
+        let app = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let app_port = app.local_addr().unwrap().port();
+        let counter = written.clone();
+        tokio::spawn(async move {
+            let (mut socket, _) = app.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let _ = socket.read(&mut buf).await.unwrap();
+            socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            let chunk = format!("{:x}\r\n{}\r\n", 64 * 1024, "x".repeat(64 * 1024));
+            while socket.write_all(chunk.as_bytes()).await.is_ok() {
+                counter.fetch_add(64 * 1024, Ordering::Relaxed);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
+
+        let (mut relay, _task) = connect_relay(app_port).await;
+        send(
+            &mut relay,
+            super::TunnelMessage::HttpRequest {
+                id: "sse".to_owned(),
+                method: "GET".to_owned(),
+                path: "/events".to_owned(),
+                headers: Vec::new(),
+                body: Vec::new(),
+                upgrade: false,
+                flow_control: false,
+            },
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        send(
+            &mut relay,
+            super::TunnelMessage::RequestCancel {
+                id: "sse".to_owned(),
+            },
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let at_cancel = written.load(Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let after = written.load(Ordering::Relaxed);
+
+        assert!(at_cancel > 0, "the local app never started streaming");
+        assert_eq!(
+            after, at_cancel,
+            "the app kept reading a cancelled response: {at_cancel} -> {after} bytes"
+        );
     }
 }

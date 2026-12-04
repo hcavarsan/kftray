@@ -7,7 +7,10 @@ use ratatui::crossterm::event::{
     KeyEvent,
     KeyModifiers,
 };
-use ratatui_explorer::Input;
+use ratatui_explorer::{
+    FileExplorer,
+    Input,
+};
 
 use crate::tui::input::App;
 use crate::tui::input::AppState;
@@ -60,17 +63,20 @@ pub async fn handle_import(
 pub async fn handle_export(
     app: &mut App, export_path: &Path, mode: DatabaseMode,
 ) -> Result<(), std::io::Error> {
-    log::debug!("Starting export of configs to file: {export_path:?}");
+    log::debug!(
+        "Starting export of configs to file: {}",
+        export_path.display()
+    );
 
     match export_configs_to_file(export_path, mode).await {
         Ok(_) => {
             log::debug!("Export successful");
 
-            show_confirmation_popup(app, format!("Export successful: {export_path:?}"));
+            show_confirmation_popup(app, format!("Export successful: {}", export_path.display()));
         }
         Err(e) => {
             log::error!("Export failed: {e}");
-            show_error_popup(app, format!("Export failed: {e:?}"));
+            show_error_popup(app, format!("Export failed: {e}"));
         }
     }
     Ok(())
@@ -89,6 +95,24 @@ pub fn show_error_popup(app: &mut App, message: String) {
     log::debug!("State changed to ShowErrorPopup");
 }
 
+fn show_folder_error(app: &mut App, error: std::io::Error) {
+    show_error_popup(app, format!("Cannot open folder: {error}"));
+}
+
+fn navigate(explorer: &mut FileExplorer, key_event: KeyEvent) -> std::io::Result<()> {
+    let selected = explorer
+        .files()
+        .get(explorer.selected_idx())
+        .map(|f| f.path.clone());
+    explorer
+        .handle(Input::from(&Event::Key(key_event)))
+        .inspect_err(|_| {
+            if let Some(selected) = selected {
+                let _ = explorer.set_working_file(selected);
+            }
+        })
+}
+
 pub async fn handle_import_file_explorer_input(
     app: &mut App, key: KeyCode, mode: DatabaseMode,
 ) -> Result<(), std::io::Error> {
@@ -99,8 +123,10 @@ pub async fn handle_import_file_explorer_input(
         return Ok(());
     }
 
-    app.import_file_explorer
-        .handle(Input::from(&Event::Key(key_event)))?;
+    if let Err(e) = navigate(&mut app.import_file_explorer, key_event) {
+        show_folder_error(app, e);
+        return Ok(());
+    }
 
     match key {
         KeyCode::Esc => close_import_file_explorer(app),
@@ -119,9 +145,9 @@ pub async fn handle_import_enter_key(
         .map(|f| f.path.clone())
     {
         if selected_path.is_dir() {
-            app.import_file_explorer
-                .set_cwd(selected_path.clone())
-                .unwrap();
+            if let Err(e) = app.import_file_explorer.set_cwd(selected_path) {
+                show_folder_error(app, e);
+            }
         } else if selected_path.extension().and_then(|s| s.to_str()) == Some("json") {
             handle_import(app, &selected_path, mode).await?;
         } else {
@@ -153,8 +179,10 @@ pub async fn handle_export_file_explorer_input(
         return Ok(());
     }
 
-    app.export_file_explorer
-        .handle(Input::from(&Event::Key(key_event)))?;
+    if let Err(e) = navigate(&mut app.export_file_explorer, key_event) {
+        show_folder_error(app, e);
+        return Ok(());
+    }
 
     match app.state {
         AppState::ShowInputPrompt => handle_export_input_prompt(app, key, mode).await?,
@@ -167,22 +195,16 @@ pub async fn handle_export_file_explorer_input(
 }
 
 pub async fn handle_export_enter_key(app: &mut App) -> Result<(), std::io::Error> {
-    if let Some(selected_file) = app
-        .export_file_explorer
+    let explorer = &app.export_file_explorer;
+    let cwd = explorer.cwd().to_path_buf();
+    let target = explorer
         .files()
-        .get(app.export_file_explorer.selected_idx())
-    {
-        let selected_path = selected_file.path.clone();
-        log::debug!("Selected path: {selected_path:?}");
-
-        if selected_file.is_dir {
-            log::debug!("Changed working directory to: {selected_path:?}");
-            app.selected_file_path = Some(selected_path.clone());
-            app.state = AppState::ShowInputPrompt;
-        }
-    } else {
-        log::warn!("No file selected");
-    }
+        .get(explorer.selected_idx())
+        .filter(|f| f.is_dir && Some(f.path.as_path()) != cwd.parent())
+        .map_or(cwd.clone(), |f| f.path.clone());
+    log::debug!("Export folder: {}", target.display());
+    app.selected_file_path = Some(target);
+    app.state = AppState::ShowInputPrompt;
     Ok(())
 }
 

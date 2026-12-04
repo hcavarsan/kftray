@@ -88,18 +88,22 @@ pub async fn delete_config(id: i64) -> Result<(), String> {
 
 pub async fn delete_configs_with_pool(ids: Vec<i64>, pool: &SqlitePool) -> Result<(), DbError> {
     let mut transaction = pool.begin().await?;
-    for id in &ids {
+    delete_configs_on(&mut transaction, &ids).await?;
+    transaction.commit().await?;
+    Ok(())
+}
+
+async fn delete_configs_on(conn: &mut SqliteConnection, ids: &[i64]) -> Result<(), DbError> {
+    for id in ids {
         sqlx::query("DELETE FROM configs WHERE id = ?1")
             .bind(id)
-            .execute(&mut *transaction)
+            .execute(&mut *conn)
             .await
             .map_err(|e| {
                 DbError::QueryFailed(format!("Failed to delete config with id {id}: {e}"))
             })?;
     }
-    remove_configs_from_shortcuts(&mut transaction, &ids).await?;
-    transaction.commit().await?;
-    Ok(())
+    remove_configs_from_shortcuts(conn, ids).await
 }
 
 pub async fn delete_configs(ids: Vec<i64>) -> Result<(), String> {
@@ -453,6 +457,21 @@ fn validate_imported_config(config: &Config) -> Result<(), String> {
                     ));
                 }
             }
+            match config.exposure_local_scheme.as_deref() {
+                None | Some("http") => {}
+                Some("https") if !config.exposes_tcp() => {}
+                Some("https") => {
+                    return Err(
+                        "Local scheme 'https' needs an HTTP exposure. TCP exposes carry raw bytes"
+                            .to_string(),
+                    );
+                }
+                Some(other) => {
+                    return Err(format!(
+                        "Local scheme must be 'http' or 'https', got '{other}'"
+                    ));
+                }
+            }
         }
         Some(WORKLOAD_SSH_PORT_FORWARD) => {
             if config.protocol != "tcp" {
@@ -681,14 +700,10 @@ pub fn parse_import_configs(json: &str) -> Result<Vec<Config>, String> {
 }
 
 fn parse_config_json(json: &str) -> Result<Vec<Config>, String> {
-    let parsed: Vec<Config> = match serde_json::from_str(json) {
-        Ok(configs) => configs,
-        Err(e) => {
-            info!("Failed to parse JSON as Vec<Config>: {e}. Trying as single Config.");
-            let config = serde_json::from_str::<Config>(json)
-                .map_err(|e| format!("Failed to parse config: {e}"))?;
-            vec![config]
-        }
+    let parsed: Vec<Config> = if json.trim_start().starts_with('[') {
+        serde_json::from_str(json).map_err(|e| format!("Failed to parse config: {e}"))?
+    } else {
+        vec![serde_json::from_str(json).map_err(|e| format!("Failed to parse config: {e}"))?]
     };
 
     Ok(dedup_configs(parsed))
@@ -816,12 +831,6 @@ async fn save_imported_configs(
             .map_err(|e| format!("Failed to merge config: {e}"))?;
         ids.push(id);
     }
-    transaction.commit().await.map_err(|e| e.to_string())?;
-
-    if let Err(e) = migrate_configs(Some(pool)).await {
-        return Err(format!("Error migrating configs: {e}"));
-    }
-
     if replace {
         let removed_ids = existing_configs
             .into_iter()
@@ -829,10 +838,15 @@ async fn save_imported_configs(
             .filter(|id| !ids.contains(id))
             .collect::<Vec<_>>();
         if !removed_ids.is_empty() {
-            delete_configs_with_pool(removed_ids, pool)
+            delete_configs_on(&mut transaction, &removed_ids)
                 .await
                 .map_err(|e| e.to_string())?;
         }
+    }
+    transaction.commit().await.map_err(|e| e.to_string())?;
+
+    if let Err(e) = migrate_configs(Some(pool)).await {
+        return Err(format!("Error migrating configs: {e}"));
     }
 
     Ok(ids)
@@ -2274,6 +2288,7 @@ mod tests {
             "namespace": "default", "alias": "db", "local_port": 5432});
         let http = json!({"workload_type": "expose", "exposure_type": "cluster",
             "exposure_protocol": "http", "protocol": "tcp", "context": "ctx",
+            "exposure_local_scheme": "https", "exposure_local_ca_cert": "/certs/ca.pem",
             "namespace": "default", "alias": "web", "local_port": 3000});
         import_configs_with_pool(json!([tcp, http]).to_string(), &source)
             .await
@@ -2284,16 +2299,23 @@ mod tests {
         import_configs_with_pool(exported, &target).await.unwrap();
 
         let configs = read_configs_with_pool(&target).await.unwrap();
-        let protocol_of = |alias: &str| {
+        let config_of = |alias: &str| {
             configs
                 .iter()
                 .find(|c| c.alias.as_deref() == Some(alias))
                 .unwrap()
-                .exposure_protocol
-                .clone()
         };
-        assert_eq!(protocol_of("db").as_deref(), Some("tcp"));
-        assert_eq!(protocol_of("web"), None);
+        assert_eq!(config_of("db").exposure_protocol.as_deref(), Some("tcp"));
+        assert_eq!(config_of("db").exposure_local_scheme, None);
+        assert_eq!(config_of("web").exposure_protocol, None);
+        assert_eq!(
+            config_of("web").exposure_local_scheme.as_deref(),
+            Some("https")
+        );
+        assert_eq!(
+            config_of("web").exposure_local_ca_cert.as_deref(),
+            Some("/certs/ca.pem")
+        );
     }
 
     #[test]
@@ -2314,6 +2336,27 @@ mod tests {
         );
         let unknown = validate_imported_config(&expose("cluster", "udp")).unwrap_err();
         assert!(unknown.contains("got 'udp'"), "{unknown}");
+    }
+
+    #[test]
+    fn test_import_rejects_https_on_a_tcp_expose_and_unknown_local_schemes() {
+        let expose = |exposure_protocol: &str, scheme: &str| -> Config {
+            serde_json::from_value(json!({"workload_type": "expose",
+                "exposure_type": "cluster", "exposure_protocol": exposure_protocol,
+                "exposure_local_scheme": scheme, "protocol": "tcp", "namespace": "default",
+                "alias": "web", "local_port": 8443}))
+            .unwrap()
+        };
+
+        assert!(validate_imported_config(&expose("http", "https")).is_ok());
+        assert!(validate_imported_config(&expose("tcp", "http")).is_ok());
+        let tcp_https = validate_imported_config(&expose("tcp", "https")).unwrap_err();
+        assert!(
+            tcp_https.contains("TCP exposes carry raw bytes"),
+            "{tcp_https}"
+        );
+        let unknown = validate_imported_config(&expose("http", "ftp")).unwrap_err();
+        assert!(unknown.contains("got 'ftp'"), "{unknown}");
     }
 
     fn ssh_import(overrides: serde_json::Value) -> String {
@@ -2380,6 +2423,32 @@ mod tests {
                 "instance": "j"}}]);
         let error = parse_import_configs(&on_service.to_string()).unwrap_err();
         assert!(error.contains("only valid for ssh-port-forward"), "{error}");
+    }
+
+    #[test]
+    fn test_import_of_a_config_list_should_report_the_bad_field() {
+        let valid = json!({"service": "s", "namespace": "n", "remote_port": 80,
+            "local_port": 80, "context": "k", "workload_type": "service", "protocol": "tcp"});
+        for (field, value, expected) in [
+            (
+                "local_port",
+                json!(70000),
+                "invalid value: integer `70000`, expected u16",
+            ),
+            (
+                "remote_port",
+                json!("80"),
+                "invalid type: string \"80\", expected u16",
+            ),
+        ] {
+            let mut bad = valid.clone();
+            bad[field] = value;
+            let error = parse_import_configs(&json!([valid, bad]).to_string()).unwrap_err();
+            assert!(error.contains(expected), "{error}");
+        }
+
+        let single = parse_import_configs(&valid.to_string()).unwrap();
+        assert_eq!(single.len(), 1);
     }
 
     #[test]
@@ -3348,5 +3417,46 @@ mod tests {
         .unwrap();
         assert!(third.is_empty());
         assert_eq!(read_configs_with_pool(&pool).await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn failed_replace_keeps_only_the_old_configs() {
+        let pool = setup_test_db().await;
+        insert_config_with_pool(
+            Config {
+                service: Some("old-a".into()),
+                namespace: "ns".into(),
+                ..Config::default()
+            },
+            &pool,
+        )
+        .await
+        .unwrap();
+        sqlx::query(
+            "CREATE TRIGGER block_delete BEFORE DELETE ON configs BEGIN SELECT RAISE(ABORT, \
+             'blocked'); END",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let replaced = replace_configs_with_pool(
+            vec![Config {
+                service: Some("new-b".into()),
+                namespace: "ns2".into(),
+                ..Config::default()
+            }],
+            &pool,
+        )
+        .await;
+
+        assert!(replaced.is_err());
+        let services: Vec<_> = read_configs_with_pool(&pool)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|config| config.service)
+            .collect();
+        assert_eq!(services, vec![Some("old-a".to_string())]);
     }
 }
