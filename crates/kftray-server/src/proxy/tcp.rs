@@ -101,10 +101,11 @@ impl TcpProxy {
     }
 
     async fn handle_tcp_connection(
-        &self, inbound: TcpStream, config: &ProxyConfig,
+        &self, mut inbound: TcpStream, config: &ProxyConfig,
     ) -> Result<(), ProxyError> {
-        let outbound = self.connect_to_target(config).await?;
-        let (mut inbound, mut outbound) = (inbound, outbound);
+        let mut outbound = self.connect_to_target(config).await?;
+        inbound.set_nodelay(true)?;
+        outbound.set_nodelay(true)?;
 
         match copy_bidirectional(&mut inbound, &mut outbound).await {
             Ok((from_client, from_server)) => {
@@ -229,6 +230,11 @@ mod tests {
 
     async fn setup_proxy() -> (TestServer, Arc<Notify>, SocketAddr) {
         let echo_server = test_utils::setup_test_tcp_echo_server().await;
+        let (shutdown, addr) = start_proxy(echo_server.addr()).await;
+        (echo_server, shutdown, addr)
+    }
+
+    async fn start_proxy(target: SocketAddr) -> (Arc<Notify>, SocketAddr) {
         let proxy = TcpProxy::new();
         let shutdown = Arc::new(Notify::new());
         let shutdown_clone = shutdown.clone();
@@ -239,8 +245,8 @@ mod tests {
         drop(listener);
 
         let config = ProxyConfig::builder()
-            .target_host(echo_server.addr().ip().to_string())
-            .target_port(echo_server.addr().port())
+            .target_host(target.ip().to_string())
+            .target_port(target.port())
             .proxy_port(addr.port())
             .proxy_type(ProxyType::Tcp)
             .build()
@@ -256,7 +262,7 @@ mod tests {
             "Proxy failed to start"
         );
 
-        (echo_server, shutdown_clone, addr)
+        (shutdown_clone, addr)
     }
 
     #[tokio::test]
@@ -380,6 +386,46 @@ mod tests {
         }
 
         echo_server.shutdown();
+    }
+
+    #[tokio::test]
+    async fn a_reply_split_in_two_writes_is_not_held_back() {
+        let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = target.accept().await.unwrap();
+                stream.set_nodelay(true).unwrap();
+                tokio::spawn(async move {
+                    let mut request = [0u8; 1];
+                    while stream.read_exact(&mut request).await.is_ok() {
+                        stream.write_all(&[1u8; 200]).await.unwrap();
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                        stream.write_all(&[2u8; 200]).await.unwrap();
+                    }
+                });
+            }
+        });
+        let (shutdown, proxy_addr) = start_proxy(target_addr).await;
+
+        let mut client = TcpStream::connect(proxy_addr).await.unwrap();
+        client.set_nodelay(true).unwrap();
+        let mut reply = [0u8; 400];
+        let started = std::time::Instant::now();
+        for _ in 0..10 {
+            client.write_all(&[0u8]).await.unwrap();
+            tokio::time::timeout(TEST_TIMEOUT, client.read_exact(&mut reply))
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < Duration::from_millis(200),
+            "10 round trips took {elapsed:?}"
+        );
+        shutdown.notify_one();
     }
 
     #[tokio::test]
