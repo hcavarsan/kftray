@@ -53,13 +53,21 @@ impl ConfigImporter {
             output::status!("Clearing existing configurations");
         }
 
-        let saved_ids: Vec<i64> = get_configs_with_mode(mode)
-            .await?
-            .into_iter()
-            .filter_map(|config| config.id)
-            .collect();
+        let saved_ids = Self::saved_config_ids(mode).await?;
         let mut ids = Vec::new();
         delete_configs_if_idle(&saved_ids, mode, || async {
+            let unguarded: Vec<String> = Self::saved_config_ids(mode)
+                .await?
+                .into_iter()
+                .filter(|id| !saved_ids.contains(id))
+                .map(|id| id.to_string())
+                .collect();
+            if !unguarded.is_empty() {
+                return Err(format!(
+                    "Configurations were saved during the flush: {}. Run it again.",
+                    unguarded.join(", ")
+                ));
+            }
             kftray_commons::utils::github::clear_existing_configs_with_mode(mode)
                 .await
                 .map_err(|e| format!("Failed to clear existing configs: {e}"))?;
@@ -72,6 +80,14 @@ impl ConfigImporter {
             output::warning!("Warning: Failed to stop all port forwards during flush: {e:?}");
         }
         Ok(ids)
+    }
+
+    async fn saved_config_ids(mode: DatabaseMode) -> Result<Vec<i64>, String> {
+        Ok(get_configs_with_mode(mode)
+            .await?
+            .into_iter()
+            .filter_map(|config| config.id)
+            .collect())
     }
 
     fn print_import_start_message(cli: &Cli, mode: DatabaseMode) {
