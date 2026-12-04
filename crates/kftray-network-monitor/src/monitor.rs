@@ -841,4 +841,59 @@ mod tests {
             "an aborted fast check kept the health check slot"
         );
     }
+
+    #[test]
+    fn a_network_that_comes_back_resets_the_reconnect_breaker() {
+        let mut state = TaskState::default();
+        state.update_network_state(true);
+        for _ in 0..state.max_reconnect_attempts {
+            state.start_reconnect();
+            state.finish_reconnect();
+        }
+        assert!(
+            !state.can_reconnect(),
+            "the breaker must trip after max attempts"
+        );
+
+        state.update_network_state(false);
+        state.update_network_state(true);
+
+        assert!(
+            state.can_reconnect(),
+            "a new outage must get a fresh set of reconnect attempts"
+        );
+    }
+
+    #[tokio::test]
+    async fn reconnect_waits_for_a_stable_network_and_then_for_the_rate_limit() {
+        let _db = test_db().await;
+        let _process = PROCESS_TEST_MUTEX.lock().await;
+        let (_env, _dir) = init_db().await;
+        let local = TcpListener::bind("127.0.0.1:0").unwrap();
+        let id = register_running_forward(&local, "tcp").await;
+        let monitor = probing_monitor(Duration::from_secs(3600));
+        let state = monitor.get_task_state().await;
+        *state.lock().await = TaskState::default();
+        state.lock().await.update_network_state(true);
+
+        let while_flapping = monitor.should_start_reconnect().await;
+        state.lock().await.network_stable_since = Some(Instant::now() - Duration::from_secs(11));
+        let once_stable = monitor.should_start_reconnect().await;
+        state.lock().await.finish_reconnect();
+        let right_after = monitor.should_start_reconnect().await;
+        CHILD_PROCESSES.remove(&id);
+
+        assert!(
+            !while_flapping,
+            "reconnect started on a network up for under 10s"
+        );
+        assert!(
+            once_stable,
+            "reconnect did not start on a network up for 11s"
+        );
+        assert!(
+            !right_after,
+            "a second reconnect started inside the 30s limit"
+        );
+    }
 }
