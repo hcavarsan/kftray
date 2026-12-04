@@ -16,7 +16,6 @@ use std::sync::atomic::{
 };
 
 use crossterm::event::{
-    self,
     Event,
     KeyCode,
     KeyModifiers,
@@ -441,7 +440,7 @@ pub struct App {
     pub selected_telemetry_button: TelemetryButton,
     pub update_progress_message: Option<String>,
     /// Set once the event loop should end: by Ctrl+C or the menu's exit
-    /// item. `run_app`'s loop checks it on the next `handle_input` return so
+    /// item. `run_app`'s loop checks it after each input poll so
     /// both exits unwind through the same shutdown path in `run_tui`,
     /// instead of each tearing the process down on its own.
     pub should_quit: bool,
@@ -1151,13 +1150,6 @@ pub fn toggle_select_all(app: &mut App) {
             selected_rows.insert(i);
         }
     }
-}
-
-pub async fn handle_input(app: &mut App, mode: DatabaseMode) -> io::Result<bool> {
-    if event::poll(std::time::Duration::from_millis(100))? {
-        return handle_input_with_reader(app, mode, event::read).await;
-    }
-    Ok(app.should_quit)
 }
 
 pub(crate) async fn handle_input_with_reader(
