@@ -361,4 +361,96 @@ mod tests {
             }
         }
     }
+
+    #[cfg(unix)]
+    mod unreadable_dir {
+        use std::os::unix::fs::PermissionsExt;
+
+        use super::*;
+
+        fn app_with_locked_dir_selected(state: AppState) -> Option<(tempfile::TempDir, App)> {
+            let root = tempfile::tempdir().unwrap();
+            let locked = root.path().join("locked");
+            std::fs::create_dir(&locked).unwrap();
+            std::fs::create_dir(root.path().join("open")).unwrap();
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+            if std::fs::read_dir(&locked).is_ok() {
+                return None;
+            }
+            let mut app = App::new(test_logger_state());
+            app.state = state;
+            app.import_file_explorer.set_cwd(root.path()).unwrap();
+            app.export_file_explorer.set_cwd(root.path()).unwrap();
+            let idx = app
+                .import_file_explorer
+                .files()
+                .iter()
+                .position(|f| f.path.ends_with("locked"))
+                .unwrap();
+            for _ in 0..idx {
+                app.import_file_explorer
+                    .handle(ratatui_explorer::Input::Down)
+                    .unwrap();
+                app.export_file_explorer
+                    .handle(ratatui_explorer::Input::Down)
+                    .unwrap();
+            }
+            Some((root, app))
+        }
+
+        fn assert_stayed_on_locked_dir(
+            app: &App, explorer: &ratatui_explorer::FileExplorer, root: &Path,
+        ) {
+            std::fs::set_permissions(root.join("locked"), std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+            assert_eq!(app.state, AppState::ShowErrorPopup);
+            assert!(
+                app.error_message
+                    .as_deref()
+                    .is_some_and(|m| m.contains("Permission denied"))
+            );
+            assert_eq!(explorer.cwd(), root);
+            assert!(explorer.current().path.ends_with("locked"));
+            assert!(explorer.files().iter().any(|f| f.path.ends_with("open")));
+        }
+
+        #[tokio::test]
+        async fn import_right_into_unreadable_dir_shows_error() {
+            let Some((root, mut app)) =
+                app_with_locked_dir_selected(AppState::ImportFileExplorerOpen)
+            else {
+                return;
+            };
+            handle_import_file_explorer_input(&mut app, KeyCode::Right, DatabaseMode::File)
+                .await
+                .unwrap();
+            assert_stayed_on_locked_dir(&app, &app.import_file_explorer, root.path());
+        }
+
+        #[tokio::test]
+        async fn import_enter_into_unreadable_dir_shows_error() {
+            let Some((root, mut app)) =
+                app_with_locked_dir_selected(AppState::ImportFileExplorerOpen)
+            else {
+                return;
+            };
+            handle_import_file_explorer_input(&mut app, KeyCode::Enter, DatabaseMode::File)
+                .await
+                .unwrap();
+            assert_stayed_on_locked_dir(&app, &app.import_file_explorer, root.path());
+        }
+
+        #[tokio::test]
+        async fn export_right_into_unreadable_dir_shows_error() {
+            let Some((root, mut app)) =
+                app_with_locked_dir_selected(AppState::ExportFileExplorerOpen)
+            else {
+                return;
+            };
+            handle_export_file_explorer_input(&mut app, KeyCode::Right, DatabaseMode::File)
+                .await
+                .unwrap();
+            assert_stayed_on_locked_dir(&app, &app.export_file_explorer, root.path());
+        }
+    }
 }
