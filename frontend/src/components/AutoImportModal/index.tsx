@@ -88,12 +88,23 @@ export function AutoImportModal({ onClose }: AutoImportModalProps) {
         aliasAsDomain,
         autoLoopback: enableAutoLoopback,
       }),
-    onSuccess: () => {
+    onSuccess: (imported: number) => {
+      if (imported === 0) {
+        toaster.warning({
+          title: 'Nothing imported',
+          description: namespace.trim()
+            ? `No annotated services found in ${namespace.trim()}.`
+            : 'No annotated services found.',
+          duration: 5000,
+        })
+
+        return
+      }
       queryClient.invalidateQueries({ queryKey: configsQuery.queryKey })
       queryClient.invalidateQueries({ queryKey: allHttpLogsEnabledQueryKey })
       toaster.success({
         title: 'Success',
-        description: 'Configs imported successfully.',
+        description: `Imported ${imported} configs.`,
         duration: 1000,
       })
       onClose()

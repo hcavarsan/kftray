@@ -26,6 +26,9 @@ export const importAnnotatedServices = async ({
       namespace: namespace.trim() || null,
     },
   )
+  if (configs.length === 0) {
+    return 0
+  }
   const json = JSON.stringify(
     configs.map(config => ({
       ...config,
@@ -35,4 +38,6 @@ export const importAnnotatedServices = async ({
   )
 
   await invoke('import_configs_cmd', { json })
+
+  return configs.length
 }
