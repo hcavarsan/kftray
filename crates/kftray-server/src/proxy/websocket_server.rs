@@ -100,6 +100,36 @@ impl TunnelConnection {
     }
 }
 
+struct AbandonedRequest {
+    id: String,
+    pending_responses: Arc<RwLock<HashMap<String, oneshot::Sender<TunnelMessage>>>>,
+    request_tx: mpsc::UnboundedSender<TunnelMessage>,
+    streams: Option<StreamSenders>,
+    answered: bool,
+}
+
+impl Drop for AbandonedRequest {
+    fn drop(&mut self) {
+        if let Some(streams) = &self.streams {
+            streams
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&self.id);
+        }
+        if self.answered {
+            return;
+        }
+        let id = std::mem::take(&mut self.id);
+        let _ = self
+            .request_tx
+            .send(TunnelMessage::RequestCancel { id: id.clone() });
+        let pending_responses = self.pending_responses.clone();
+        tokio::spawn(async move {
+            pending_responses.write().await.remove(&id);
+        });
+    }
+}
+
 /// The relay end of an upgraded connection or a TCP connection. Dropping it
 /// tells the client to close its side, unless the client closed first.
 pub struct TunnelStream {
@@ -547,14 +577,20 @@ impl WebSocketTunnelServer {
             )
         };
 
+        let mut abandoned = AbandonedRequest {
+            id: id.clone(),
+            pending_responses,
+            request_tx: request_tx.clone(),
+            streams: upgrade.then(|| streams.clone()),
+            answered: false,
+        };
         let response = match tokio::time::timeout(REQUEST_TIMEOUT, response_rx).await {
-            Ok(Ok(response)) => Ok(response),
-            Ok(Err(_)) => Err("Response channel closed".to_string()),
-            Err(_) => {
-                let mut pending = pending_responses.write().await;
-                pending.remove(&id);
-                Err("Request timeout".to_string())
+            Ok(Ok(response)) => {
+                abandoned.answered = true;
+                Ok(response)
             }
+            Ok(Err(_)) => Err("Response channel closed".to_string()),
+            Err(_) => Err("Request timeout".to_string()),
         };
 
         let accepted = matches!(
@@ -567,22 +603,18 @@ impl WebSocketTunnelServer {
             })
         );
         let stream = match incoming {
-            Some((incoming, credit)) if accepted => Some(TunnelStream {
-                id,
-                incoming,
-                credit,
-                request_tx,
-                streams,
-                half_close,
-            }),
-            Some(_) => {
-                streams
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .remove(&id);
-                None
+            Some((incoming, credit)) if accepted => {
+                abandoned.streams = None;
+                Some(TunnelStream {
+                    id,
+                    incoming,
+                    credit,
+                    request_tx,
+                    streams,
+                    half_close,
+                })
             }
-            None => None,
+            _ => None,
         };
 
         response.map(|response| (response, stream))
@@ -1146,5 +1178,88 @@ mod tests {
             }
             other => panic!("Expected the small request, got: {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn a_browser_that_leaves_frees_its_request_and_cancels_it_on_the_app() {
+        use tokio::io::AsyncWriteExt;
+
+        let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ws_addr = ws_listener.local_addr().unwrap();
+        let http_port = {
+            let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let tunnel: Arc<RwLock<Option<TunnelConnection>>> = Arc::new(RwLock::new(None));
+        let server = Arc::new(WebSocketTunnelServer {
+            tunnel: tunnel.clone(),
+            ws_port: 0,
+        });
+        let tunnel_clone = tunnel.clone();
+        tokio::spawn(async move {
+            let (stream, _) = ws_listener.accept().await.unwrap();
+            WebSocketTunnelServer::handle_tunnel_connection(tunnel_clone, stream).await
+        });
+        let shutdown = Arc::new(Notify::new());
+        let proxy = crate::proxy::reverse_http::ReverseHttpProxy::new(server.clone(), http_port);
+        let sd = shutdown.clone();
+        tokio::spawn(async move { proxy.start(sd).await });
+
+        let (mut app, _) = tokio_tungstenite::connect_async(format!("ws://{ws_addr}"))
+            .await
+            .unwrap();
+        while !server.is_connected().await {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let http_addr: std::net::SocketAddr = format!("127.0.0.1:{http_port}").parse().unwrap();
+        assert!(crate::proxy::test_utils::wait_for_port(http_addr).await);
+
+        let mut browser = tokio::net::TcpStream::connect(http_addr).await.unwrap();
+        browser
+            .write_all(b"GET /events HTTP/1.1\r\nHost: app\r\n\r\n")
+            .await
+            .unwrap();
+        async fn next_message(
+            app: &mut tokio_tungstenite::WebSocketStream<
+                tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+            >,
+        ) -> TunnelMessage {
+            loop {
+                let msg = tokio::time::timeout(Duration::from_secs(5), app.next())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                if let Message::Binary(data) = msg {
+                    return TunnelMessage::deserialize(&data).unwrap();
+                }
+            }
+        }
+        let TunnelMessage::HttpRequest { id: request_id, .. } = next_message(&mut app).await else {
+            panic!("the app did not get the request");
+        };
+        let pending_len = || async {
+            tunnel
+                .read()
+                .await
+                .as_ref()
+                .unwrap()
+                .pending_responses
+                .read()
+                .await
+                .len()
+        };
+        assert_eq!(pending_len().await, 1);
+
+        drop(browser);
+
+        let cancelled = next_message(&mut app).await;
+        assert!(
+            matches!(&cancelled, TunnelMessage::RequestCancel { id } if *id == request_id),
+            "expected a cancel for {request_id}, got {cancelled:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(pending_len().await, 0);
+        shutdown.notify_waiters();
     }
 }
