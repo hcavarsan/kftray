@@ -138,7 +138,13 @@ async fn configure_loopback_with_helper(addr: &str) -> Result<()> {
         },
     );
 
-    match kftray_helper::client::socket_comm::send_request(&socket_path, &app_id, command) {
+    let outcome = tokio::task::spawn_blocking(move || {
+        kftray_helper::client::socket_comm::send_request(&socket_path, &app_id, command)
+    })
+    .await
+    .map_err(|e| anyhow!("Helper loopback add task failed: {e}"))?;
+
+    match outcome {
         Ok(response) => match response.result {
             kftray_helper::messages::RequestResult::Success => {
                 debug!(
@@ -188,7 +194,13 @@ async fn remove_loopback_with_helper(addr: &str) -> Result<()> {
         },
     );
 
-    match kftray_helper::client::socket_comm::send_request(&socket_path, &app_id, command) {
+    let outcome = tokio::task::spawn_blocking(move || {
+        kftray_helper::client::socket_comm::send_request(&socket_path, &app_id, command)
+    })
+    .await
+    .map_err(|e| anyhow!("Helper loopback removal task failed: {e}"))?;
+
+    match outcome {
         Ok(response) => match response.result {
             kftray_helper::messages::RequestResult::Success => {
                 debug!(
@@ -868,6 +880,17 @@ mod tests {
         kftray_commons::test_utils::EnvVarGuard,
         std::thread::JoinHandle<()>,
     ) {
+        serve_one_helper_reply_after(std::time::Duration::ZERO, reply)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn serve_one_helper_reply_after(
+        delay: std::time::Duration, reply: fn(String) -> kftray_helper::messages::HelperResponse,
+    ) -> (
+        tempfile::TempDir,
+        kftray_commons::test_utils::EnvVarGuard,
+        std::thread::JoinHandle<()>,
+    ) {
         use std::io::Write;
         use std::os::unix::net::UnixListener;
 
@@ -886,6 +909,7 @@ mod tests {
                     .next()
                     .unwrap()
                     .unwrap();
+            std::thread::sleep(delay);
             let response = reply(request.request_id);
             stream
                 .write_all(&serde_json::to_vec(&response).unwrap())
@@ -937,6 +961,46 @@ mod tests {
         server.join().unwrap();
 
         assert!(outcome.is_ok(), "{outcome:?}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_slow_helper_add_does_not_block_the_runtime() {
+        let delay = std::time::Duration::from_secs(1);
+        let (_dir, _env, server) =
+            serve_one_helper_reply_after(delay, kftray_helper::messages::HelperResponse::success);
+
+        let started = std::time::Instant::now();
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            configure_loopback_with_helper("127.0.0.200"),
+        )
+        .await;
+        let elapsed = started.elapsed();
+        server.join().unwrap();
+
+        assert!(outcome.is_err(), "{outcome:?}");
+        assert!(elapsed < delay, "200ms timeout returned after {elapsed:?}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_slow_helper_remove_does_not_block_the_runtime() {
+        let delay = std::time::Duration::from_secs(1);
+        let (_dir, _env, server) =
+            serve_one_helper_reply_after(delay, kftray_helper::messages::HelperResponse::success);
+
+        let started = std::time::Instant::now();
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            remove_loopback_with_helper("127.0.0.200"),
+        )
+        .await;
+        let elapsed = started.elapsed();
+        server.join().unwrap();
+
+        assert!(outcome.is_err(), "{outcome:?}");
+        assert!(elapsed < delay, "200ms timeout returned after {elapsed:?}");
     }
 
     #[cfg(target_os = "windows")]
