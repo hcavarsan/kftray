@@ -349,16 +349,28 @@ impl WebSocketTunnelClient {
 
         let target = Arc::new(self.clone());
         let mut requests = JoinSet::new();
+        let mut request_tasks: HashMap<String, tokio::task::AbortHandle> = HashMap::new();
+        let mut request_ids: HashMap<tokio::task::Id, String> = HashMap::new();
         let mut streams = StreamRoutes::new();
         let (outgoing_tx, mut outgoing_rx) = mpsc::unbounded_channel::<TunnelMessage>();
 
         loop {
             let msg = tokio::select! {
-                Some(joined) = requests.join_next(), if !requests.is_empty() => {
+                Some(joined) = requests.join_next_with_id(), if !requests.is_empty() => {
                     let (response_msg, upgraded) = match joined {
-                        Ok(reply) => reply,
+                        Ok((task, reply)) => {
+                            if let Some(id) = request_ids.remove(&task) {
+                                request_tasks.remove(&id);
+                            }
+                            reply
+                        }
                         Err(e) => {
-                            error!("Request task failed: {}", e);
+                            if let Some(id) = request_ids.remove(&e.id()) {
+                                request_tasks.remove(&id);
+                            }
+                            if !e.is_cancelled() {
+                                error!("Request task failed: {}", e);
+                            }
                             continue;
                         }
                     };
@@ -420,7 +432,8 @@ impl WebSocketTunnelClient {
 
                         let target = Arc::clone(&target);
                         let http_client = http_client.clone();
-                        requests.spawn(async move {
+                        let id_for_cancel = id.clone();
+                        let task = requests.spawn(async move {
                             target
                                 .forward_to_local_service(
                                     &http_client,
@@ -433,6 +446,8 @@ impl WebSocketTunnelClient {
                                 )
                                 .await
                         });
+                        request_ids.insert(task.id(), id_for_cancel.clone());
+                        request_tasks.insert(id_for_cancel, task);
                     }
                     Ok(TunnelMessage::StreamOpen { id }) => {
                         let (to_local_rx, credit) = add_stream(&mut streams, id.clone());
@@ -480,6 +495,12 @@ impl WebSocketTunnelClient {
                         }
                     }
                     Ok(TunnelMessage::StreamClose { id }) => {
+                        streams.remove(&id);
+                    }
+                    Ok(TunnelMessage::RequestCancel { id }) => {
+                        if let Some(task) = request_tasks.remove(&id) {
+                            task.abort();
+                        }
                         streams.remove(&id);
                     }
                     Ok(TunnelMessage::Ping) => {
@@ -2523,5 +2544,70 @@ mod tests {
             }
         }
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_request_stops_reading_the_local_app() {
+        use std::sync::Arc;
+        use std::sync::atomic::{
+            AtomicUsize,
+            Ordering,
+        };
+
+        use tokio::io::AsyncReadExt;
+
+        let written = Arc::new(AtomicUsize::new(0));
+        let app = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let app_port = app.local_addr().unwrap().port();
+        let counter = written.clone();
+        tokio::spawn(async move {
+            let (mut socket, _) = app.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let _ = socket.read(&mut buf).await.unwrap();
+            socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            let chunk = format!("{:x}\r\n{}\r\n", 64 * 1024, "x".repeat(64 * 1024));
+            while socket.write_all(chunk.as_bytes()).await.is_ok() {
+                counter.fetch_add(64 * 1024, Ordering::Relaxed);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
+
+        let (mut relay, _task) = connect_relay(app_port).await;
+        send(
+            &mut relay,
+            super::TunnelMessage::HttpRequest {
+                id: "sse".to_owned(),
+                method: "GET".to_owned(),
+                path: "/events".to_owned(),
+                headers: Vec::new(),
+                body: Vec::new(),
+                upgrade: false,
+                flow_control: false,
+            },
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        send(
+            &mut relay,
+            super::TunnelMessage::RequestCancel {
+                id: "sse".to_owned(),
+            },
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let at_cancel = written.load(Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let after = written.load(Ordering::Relaxed);
+
+        assert!(at_cancel > 0, "the local app never started streaming");
+        assert_eq!(
+            after, at_cancel,
+            "the app kept reading a cancelled response: {at_cancel} -> {after} bytes"
+        );
     }
 }
