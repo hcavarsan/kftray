@@ -118,6 +118,36 @@ async fn flush_replaces_saved_configs_after_a_valid_import() {
     assert_eq!(saved_aliases().await, vec!["new"]);
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn flush_keeps_saved_configs_another_process_is_forwarding() {
+    let _db = db_with_saved_config().await;
+    let saved_id = read_configs_with_mode(DatabaseMode::File).await.unwrap()[0]
+        .id
+        .unwrap();
+    let mut owner = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    let mut state = kftray_commons::models::config_state_model::ConfigState::new(saved_id, true);
+    state.process_id = Some(owner.id());
+    kftray_commons::utils::config_state::update_config_state_with_mode(&state, DatabaseMode::File)
+        .await
+        .unwrap();
+    let json = r#"{"alias":"new","namespace":"default","service":"web","remote_port":80,"protocol":"tcp","workload_type":"service","context":"x"}"#;
+
+    let outcome = flush_import(&["--json", json]).await;
+    owner.kill().unwrap();
+    owner.wait().unwrap();
+
+    let error = outcome.unwrap_err();
+    assert!(
+        error.contains("Stop these configurations before deleting them"),
+        "{error}"
+    );
+    assert_eq!(saved_aliases().await, vec!["keep-me"]);
+}
+
 #[tokio::test]
 async fn import_returns_ids_of_saved_and_new_configs() {
     let _db = db_with_saved_config().await;
