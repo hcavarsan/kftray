@@ -2,6 +2,7 @@ use std::collections::VecDeque;
 use std::io;
 
 use crossterm::{
+    event,
     execute,
     terminal::{
         EnterAlternateScreen,
@@ -35,12 +36,14 @@ use crate::tui::input::{
     AppState,
     Consent,
     UpdateInfo,
-    handle_input,
+    handle_input_with_reader,
     start_discovered_configs,
 };
 use crate::tui::ui::draw_ui;
 
 type UpdateCheckTask = JoinHandle<Result<UpdateInfo, String>>;
+
+const DB_READ_EVERY_TICKS: u32 = 5;
 
 pub(crate) use crate::core::port_forward::CLEANUP_RECONCILE_TIMEOUT;
 
@@ -171,14 +174,20 @@ where
     std::io::Error: From<B::Error>,
 {
     let mut interval = time::interval(Duration::from_millis(100));
+    let mut config_states = Vec::new();
+    let mut ticks_since_read = DB_READ_EVERY_TICKS;
 
     loop {
-        let configs = read_configs_with_mode(mode).await.unwrap_or_default();
-        let config_states = read_config_states_with_mode(mode).await.unwrap_or_default();
+        if ticks_since_read >= DB_READ_EVERY_TICKS || !app.configs_being_processed.is_empty() {
+            let configs = read_configs_with_mode(mode).await.unwrap_or_default();
+            config_states = read_config_states_with_mode(mode).await.unwrap_or_default();
 
-        app.update_configs(&configs, &config_states);
-        app.load_http_logs_states(&configs, mode).await;
-        app.load_active_pods(&config_states).await;
+            app.update_configs(&configs, &config_states);
+            app.load_http_logs_states(&configs, mode).await;
+            app.load_active_pods(&config_states).await;
+            ticks_since_read = 0;
+        }
+        ticks_since_read += 1;
 
         if let Some(discovery) = discovery.as_mut() {
             let to_start = discovery.take_to_start();
@@ -230,7 +239,12 @@ where
             app.throbber_state.calc_next();
         }
 
-        if handle_input(app, mode).await? {
+        if event::poll(Duration::from_millis(100))? {
+            if handle_input_with_reader(app, mode, event::read).await? {
+                break;
+            }
+            ticks_since_read = DB_READ_EVERY_TICKS;
+        } else if app.should_quit {
             break;
         }
 
