@@ -214,9 +214,13 @@ pub async fn open_log_file(log_file_name: String) -> Result<(), String> {
         .canonicalize()
         .map_err(|e| format!("Failed to canonicalize log folder path: {e}"))?;
 
-    let canonical_file_path = log_file_path
-        .canonicalize()
-        .map_err(|e| format!("Failed to canonicalize log file path: {e}"))?;
+    let canonical_file_path = log_file_path.canonicalize().map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            "No requests logged yet for this forward".to_string()
+        } else {
+            format!("Failed to canonicalize log file path: {e}")
+        }
+    })?;
 
     // Verify the file is actually within the log directory
     if !canonical_file_path.starts_with(&canonical_log_folder) {
@@ -951,6 +955,19 @@ mod tests {
                 "Error message should not be empty for invalid UTF-8 path"
             ),
         }
+    }
+
+    #[tokio::test]
+    async fn opening_a_log_file_before_any_request_says_nothing_was_logged() {
+        use kftray_commons::test_utils::EnvVarGuard;
+
+        let config_dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(config_dir.path().join("http_logs")).unwrap();
+        let _config = EnvVarGuard::set("KFTRAY_CONFIG", config_dir.path().to_str().unwrap());
+
+        let error = open_log_file("1_8080.http".to_string()).await.unwrap_err();
+
+        assert_eq!(error, "No requests logged yet for this forward");
     }
 
     #[tokio::test]
