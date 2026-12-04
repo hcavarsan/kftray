@@ -56,4 +56,24 @@ describe('importAnnotatedServices', () => {
       expect.anything(),
     )
   })
+
+  it('imports nothing and reports zero when no service is annotated', async () => {
+    await expect(importAnnotatedServices(request('team-a'))).resolves.toBe(0)
+    expect(invoke).not.toHaveBeenCalledWith(
+      'import_configs_cmd',
+      expect.anything(),
+    )
+  })
+
+  it('reports how many annotated services it imported', async () => {
+    vi.mocked(invoke).mockResolvedValueOnce([
+      { alias: 'api', domain_enabled: false, auto_loopback_address: false },
+      { alias: 'web', domain_enabled: false, auto_loopback_address: false },
+    ])
+
+    await expect(importAnnotatedServices(request('team-a'))).resolves.toBe(2)
+    expect(invoke).toHaveBeenCalledWith('import_configs_cmd', {
+      json: expect.any(String),
+    })
+  })
 })
