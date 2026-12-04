@@ -229,3 +229,23 @@ impl ShortcutParser {
         self.key_mappings.keys().map(String::as_str)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_key_without_a_modifier_is_rejected() {
+        let parser = ShortcutParser::new();
+
+        assert!(parser.parse("a").is_err());
+        assert!(!parser.validate_shortcut("f5").unwrap());
+    }
+
+    #[test]
+    fn two_keys_in_one_shortcut_are_rejected() {
+        let parser = ShortcutParser::new();
+
+        assert!(parser.parse("ctrl+a+b").is_err());
+    }
+}
