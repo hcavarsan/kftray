@@ -31,6 +31,7 @@ import { TagsField } from './TagsField'
 import type { AddConfigModalProps, ConfigDraft, PortOption } from './types'
 import {
   applyDraftChange,
+  fetchErrorText,
   tagSuggestions,
   toConfig,
   toDraft,
@@ -202,9 +203,12 @@ export function AddConfigModal({
                     ? {
                         ...shownErrors,
                         [workloadType === 'pod' ? 'target' : 'service']:
-                          workloadType === 'pod'
-                            ? 'Error fetching pods'
-                            : 'Error fetching services',
+                          fetchErrorText(
+                            workloadType === 'pod'
+                              ? 'Error fetching pods'
+                              : 'Error fetching services',
+                            resourceQuery.error,
+                          ),
                       }
                     : shownErrors
                 }
@@ -216,7 +220,11 @@ export function AddConfigModal({
                 }
                 onUpdate={update}
                 options={resourceOptions}
-                portError={portQuery.error ? 'Error fetching ports' : undefined}
+                portError={
+                  portQuery.error
+                    ? fetchErrorText('Error fetching ports', portQuery.error)
+                    : undefined
+                }
                 portOptions={portOptions}
                 portsLoading={portQuery.isLoading}
                 portsMessage={

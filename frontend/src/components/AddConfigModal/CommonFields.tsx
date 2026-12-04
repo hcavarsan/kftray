@@ -10,6 +10,7 @@ import type { WorkloadType } from '@/types'
 import { Field, FieldCreatableSelect, FieldSelect, TextField } from './Field'
 import { SSH_PROVIDERS } from './ssh/providers'
 import type { ConfigDraft, StringOption } from './types'
+import { fetchErrorText } from './utils'
 
 interface WorkloadOption extends StringOption {
   beta?: boolean
@@ -27,7 +28,7 @@ const workloadTypeOptions: WorkloadOption[] = [
 function ErrorText({ error, label }: { error: unknown; label: string }) {
   return error ? (
     <Text color='danger.fg' fontSize='xs'>
-      {label}
+      {fetchErrorText(label, error)}
     </Text>
   ) : null
 }

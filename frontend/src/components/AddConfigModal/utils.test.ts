@@ -3,7 +3,13 @@ import { describe, expect, it } from 'vitest'
 import type { SshProvider, StoredConfig } from '@/types'
 
 import type { ConfigDraft } from './types'
-import { applyDraftChange, toConfig, toDraft, validateDraft } from './utils'
+import {
+  applyDraftChange,
+  fetchErrorText,
+  toConfig,
+  toDraft,
+  validateDraft,
+} from './utils'
 
 const draft: ConfigDraft = {
   context: 'ctx',
@@ -263,5 +269,22 @@ describe('ssh-port-forward drafts', () => {
     })
 
     expect(errors.ssh_provider).toBe('This SSH provider needs a newer kftray')
+  })
+})
+
+describe('fetchErrorText', () => {
+  it('keeps the reason the backend gave for a failed fetch', () => {
+    expect(
+      fetchErrorText(
+        'Error fetching namespaces',
+        'Failed to list namespaces: Unauthorized',
+      ),
+    ).toBe('Error fetching namespaces: Failed to list namespaces: Unauthorized')
+  })
+
+  it('reads the message of a thrown error', () => {
+    expect(
+      fetchErrorText('Error fetching pods', new Error('connection refused')),
+    ).toBe('Error fetching pods: connection refused')
   })
 })
