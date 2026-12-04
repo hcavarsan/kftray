@@ -1444,14 +1444,19 @@ pub(crate) async fn release_address_with_fallback(
     // interface alias, or one where cleanup happens on restart, reports success
     // here and the stop can complete. Only a platform release that actually
     // fails keeps the cleanup record for a later retry.
-    // Under the same deadline as the helper release: the platform release
-    // already shells out its own blocking work, so awaiting it directly here
-    // does not hold a runtime worker for the duration of the command.
-    let platform = timeout(
-        ADDRESS_RELEASE_TIMEOUT,
-        crate::network_utils::remove_loopback_address(address),
-    )
-    .await;
+    let platform = timeout(ADDRESS_RELEASE_TIMEOUT, {
+        let releasing = Arc::clone(&releasing);
+        tokio::spawn(async move {
+            let _releasing = releasing;
+            crate::network_utils::remove_loopback_address(&address_owned).await
+        })
+    })
+    .await
+    .map(|joined| {
+        joined
+            .map_err(anyhow::Error::from)
+            .and_then(|released| released)
+    });
     match platform {
         Ok(Ok(
             crate::network_utils::LoopbackRelease::Released
