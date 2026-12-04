@@ -4479,6 +4479,7 @@ dependencies = [
  "kube-runtime",
  "libc",
  "log",
+ "openssl",
  "reqwest 0.13.5",
  "rstest",
  "rustls",

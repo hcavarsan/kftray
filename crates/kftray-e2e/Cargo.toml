@@ -33,3 +33,7 @@ rstest = "0.28.0"
 
 [target."cfg(unix)".dependencies]
 libc = { workspace = true }
+
+[target."cfg(windows)".dependencies]
+# Kube enables OpenSSL without vendoring in the standalone e2e build.
+openssl = { workspace = true }
