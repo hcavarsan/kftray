@@ -198,6 +198,14 @@ fn calculate_folder_size_with_depth(path: &Path, depth: usize) -> Result<u64, St
     Ok(size)
 }
 
+fn missing_log_or(error: std::io::Error, what: &str) -> String {
+    if error.kind() == std::io::ErrorKind::NotFound {
+        "No requests logged yet for this forward".to_string()
+    } else {
+        format!("Failed to canonicalize {what} path: {error}")
+    }
+}
+
 // File Opening Commands
 
 #[tauri::command]
@@ -212,15 +220,11 @@ pub async fn open_log_file(log_file_name: String) -> Result<(), String> {
     // Canonicalize paths to resolve any .. or symlinks
     let canonical_log_folder = log_folder_path
         .canonicalize()
-        .map_err(|e| format!("Failed to canonicalize log folder path: {e}"))?;
+        .map_err(|e| missing_log_or(e, "log folder"))?;
 
-    let canonical_file_path = log_file_path.canonicalize().map_err(|e| {
-        if e.kind() == std::io::ErrorKind::NotFound {
-            "No requests logged yet for this forward".to_string()
-        } else {
-            format!("Failed to canonicalize log file path: {e}")
-        }
-    })?;
+    let canonical_file_path = log_file_path
+        .canonicalize()
+        .map_err(|e| missing_log_or(e, "log file"))?;
 
     // Verify the file is actually within the log directory
     if !canonical_file_path.starts_with(&canonical_log_folder) {
@@ -961,13 +965,20 @@ mod tests {
     async fn opening_a_log_file_before_any_request_says_nothing_was_logged() {
         use kftray_commons::test_utils::EnvVarGuard;
 
-        let config_dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(config_dir.path().join("http_logs")).unwrap();
-        let _config = EnvVarGuard::set("KFTRAY_CONFIG", config_dir.path().to_str().unwrap());
+        for create_folder in [true, false] {
+            let config_dir = tempfile::tempdir().unwrap();
+            if create_folder {
+                std::fs::create_dir_all(config_dir.path().join("http_logs")).unwrap();
+            }
+            let _config = EnvVarGuard::set("KFTRAY_CONFIG", config_dir.path().to_str().unwrap());
 
-        let error = open_log_file("1_8080.http".to_string()).await.unwrap_err();
+            let error = open_log_file("1_8080.http".to_string()).await.unwrap_err();
 
-        assert_eq!(error, "No requests logged yet for this forward");
+            assert_eq!(
+                error, "No requests logged yet for this forward",
+                "with the log folder created: {create_folder}"
+            );
+        }
     }
 
     #[tokio::test]
