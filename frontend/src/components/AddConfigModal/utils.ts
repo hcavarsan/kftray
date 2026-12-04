@@ -1,4 +1,5 @@
 import { DEFAULT_KUBECONFIG } from '@/hooks/useKubeconfigPicker'
+import { errorMessage } from '@/lib/errors'
 import type { Facet, StoredConfig } from '@/types'
 
 import { SSH_PROVIDERS, sshProviderUi } from './ssh/providers'
@@ -312,3 +313,6 @@ export function validateDraft(draft: ConfigDraft): Record<string, string> {
   }
   return errors
 }
+
+export const fetchErrorText = (label: string, error: unknown): string =>
+  `${label}: ${errorMessage(error)}`
