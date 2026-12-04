@@ -327,6 +327,7 @@ impl WebSocketTunnelServer {
             ping_interval_duration,
         );
         let mut awaiting_pong = false;
+        let write_stall_limit = ping_interval_duration + pong_timeout_duration;
         let pong_timeout = tokio::time::sleep(Duration::MAX);
         tokio::pin!(pong_timeout);
 
@@ -341,7 +342,7 @@ impl WebSocketTunnelServer {
                                         && let Ok(close) =
                                             (TunnelMessage::StreamClose { id }).serialize()
                                         && let Err(e) =
-                                            ws_write.send(Message::Binary(close.into())).await
+                                            send_unless_stalled(&mut ws_write, Message::Binary(close.into()), write_stall_limit).await
                                     {
                                         error!("Failed to send stream close: {}", e);
                                         break;
@@ -452,8 +453,12 @@ impl WebSocketTunnelServer {
                             reject_oversized(&msg, data.len(), &pending_responses).await;
                         }
                         Ok(data) => {
-                            if let Err(e) =
-                                ws_write.send(Message::Binary(data.into())).await
+                            if let Err(e) = send_unless_stalled(
+                                &mut ws_write,
+                                Message::Binary(data.into()),
+                                write_stall_limit,
+                            )
+                            .await
                             {
                                 error!(
                                     "Failed to send message through WebSocket: {}",
@@ -478,8 +483,12 @@ impl WebSocketTunnelServer {
                         );
                         break;
                     }
-                    if let Err(e) =
-                        ws_write.send(Message::Ping(vec![].into())).await
+                    if let Err(e) = send_unless_stalled(
+                        &mut ws_write,
+                        Message::Ping(vec![].into()),
+                        write_stall_limit,
+                    )
+                    .await
                     {
                         error!("Failed to send WebSocket Ping: {}", e);
                         break;
@@ -690,6 +699,21 @@ fn deliver_stream_data(streams: &StreamSenders, id: &str, data: Vec<u8>) -> bool
         open.remove(id);
     }
     delivered
+}
+
+async fn send_unless_stalled<S>(
+    ws_write: &mut S, message: Message, stall_limit: Duration,
+) -> Result<(), String>
+where
+    S: futures::Sink<Message, Error = tokio_tungstenite::tungstenite::Error> + Unpin,
+{
+    match tokio::time::timeout(stall_limit, ws_write.send(message)).await {
+        Ok(sent) => sent.map_err(|e| e.to_string()),
+        Err(_) => Err(format!(
+            "the peer read nothing for {}s",
+            stall_limit.as_secs_f32()
+        )),
+    }
 }
 
 async fn reject_oversized(
@@ -1178,6 +1202,62 @@ mod tests {
             }
             other => panic!("Expected the small request, got: {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn an_app_that_stops_reading_still_ends_the_tunnel() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let tunnel: Arc<RwLock<Option<TunnelConnection>>> = Arc::new(RwLock::new(None));
+        let tunnel_clone = tunnel.clone();
+        let server_handle = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            socket2::SockRef::from(&stream)
+                .set_send_buffer_size(4096)
+                .unwrap();
+            WebSocketTunnelServer::handle_tunnel_connection_with_keepalive(
+                tunnel_clone,
+                stream,
+                Duration::from_millis(200),
+                Duration::from_millis(100),
+            )
+            .await
+        });
+
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.set_recv_buffer_size(4096).unwrap();
+        let stream = socket.connect(addr).await.unwrap();
+        let (_stalled_app, _) = tokio_tungstenite::client_async(format!("ws://{addr}"), stream)
+            .await
+            .unwrap();
+
+        let request_tx = loop {
+            if let Some(conn) = tunnel.read().await.as_ref() {
+                break conn.request_tx.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        for i in 0..64 {
+            request_tx
+                .send(TunnelMessage::HttpRequest {
+                    id: format!("flood-{i}"),
+                    method: "POST".into(),
+                    path: "/".into(),
+                    headers: Vec::new(),
+                    body: vec![0u8; 1 << 20],
+                    upgrade: false,
+                    flow_control: false,
+                })
+                .unwrap();
+        }
+
+        let ended = tokio::time::timeout(Duration::from_secs(3), server_handle)
+            .await
+            .expect("relay still sending 3s after the app stopped reading");
+        assert!(
+            matches!(ended, Ok(Ok(()))),
+            "relay handler ended with {ended:?}"
+        );
     }
 
     #[tokio::test]
