@@ -876,24 +876,29 @@ mod tests {
         *state.lock().await = TaskState::default();
         state.lock().await.update_network_state(true);
 
+        state.lock().await.network_stable_since = Some(Instant::now() - Duration::from_secs(9));
         let while_flapping = monitor.should_start_reconnect().await;
         state.lock().await.network_stable_since = Some(Instant::now() - Duration::from_secs(11));
         let once_stable = monitor.should_start_reconnect().await;
         state.lock().await.finish_reconnect();
-        let right_after = monitor.should_start_reconnect().await;
+        state.lock().await.last_reconnect = Some(Instant::now() - Duration::from_secs(29));
+        let inside_the_gap = monitor.should_start_reconnect().await;
+        state.lock().await.last_reconnect = Some(Instant::now() - Duration::from_secs(31));
+        let after_the_gap = monitor.should_start_reconnect().await;
         CHILD_PROCESSES.remove(&id);
 
-        assert!(
-            !while_flapping,
-            "reconnect started on a network up for under 10s"
-        );
+        assert!(!while_flapping, "reconnect started on a network up for 9s");
         assert!(
             once_stable,
             "reconnect did not start on a network up for 11s"
         );
         assert!(
-            !right_after,
-            "a second reconnect started inside the 30s limit"
+            !inside_the_gap,
+            "a second reconnect started 29s after the last one"
+        );
+        assert!(
+            after_the_gap,
+            "a second reconnect did not start 31s after the last one"
         );
     }
 }
