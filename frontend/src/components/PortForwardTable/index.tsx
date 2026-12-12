@@ -12,7 +12,6 @@ import { Box, Button, Flex, Text } from '@chakra-ui/react'
 import { Header } from '@/components/Header'
 import { HeaderMenu } from '@/components/HeaderMenu'
 import { GroupAccordion } from '@/components/PortForwardTable/GroupAccordion'
-import { sshProviderInfo } from '@/components/PortForwardTable/GroupAccordion/PortForwardRow/statusInfo'
 import {
   NO_PODS,
   useActivePods,
@@ -24,6 +23,7 @@ import {
   useGroupPendingActions,
 } from '@/components/PortForwardTable/useConfigView'
 import { useGroupExpansion } from '@/components/PortForwardTable/useGroupExpansion'
+import { configMatchesSearch } from '@/components/PortForwardTable/viewUtils'
 import {
   AccordionRoot,
   type ValueChangeDetails,
@@ -87,25 +87,8 @@ export function PortForwardTable({
   const activePods = useActivePods(configs)
 
   const filteredConfigs = useMemo(() => {
-    const searchLower = search.toLowerCase()
-
     return configs
-      .filter(
-        config =>
-          (config.alias ?? '').toLowerCase().includes(searchLower) ||
-          (config.context ?? '').toLowerCase().includes(searchLower) ||
-          ((config.workload_type === 'proxy' ||
-            config.workload_type === 'ssh-port-forward') &&
-            config.remote_address.toLowerCase().includes(searchLower)) ||
-          (config.workload_type === 'ssh-port-forward' &&
-            sshProviderInfo(config.ssh_provider)
-              .summary.toLowerCase()
-              .includes(searchLower)) ||
-          String(config.local_port ?? '').includes(searchLower) ||
-          Object.entries(config.tags ?? {}).some(([key, value]) =>
-            `${key}=${value}`.toLowerCase().includes(searchLower),
-          ),
-      )
+      .filter(config => configMatchesSearch(config, search))
       .sort(
         (a, b) =>
           (a.alias ?? '').localeCompare(b.alias ?? '') ||
