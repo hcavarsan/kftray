@@ -77,6 +77,7 @@ impl ReverseHttpProxy {
                     match accept_result {
                         Ok((stream, _)) => {
                             backoff_ms = 10;
+                            let _ = stream.set_nodelay(true);
                             let tunnel = tunnel_server.clone();
                             tokio::spawn(async move {
                                 if tunnel.carries_tcp().await {
@@ -822,6 +823,64 @@ mod tests {
         relay.send(TunnelMessage::StreamClose { id }).await;
         let (mut read, _write) = client.into_split();
         assert!(read_until_closed(&mut read).await.is_empty());
+        relay.stop();
+    }
+
+    #[tokio::test]
+    async fn tcp_split_replies_and_requests_are_not_held_back() {
+        use tokio::io::{
+            AsyncReadExt,
+            AsyncWriteExt,
+        };
+
+        let mut relay = Relay::start_on(crate::models::tunnel_protocol::TCP_MODE_PATH, false).await;
+        let mut client = relay.connect_client().await;
+        client.set_nodelay(true).unwrap();
+        client.write_all(b"ping").await.unwrap();
+        let TunnelMessage::StreamOpen { id } = relay.recv().await else {
+            panic!("expected a stream open");
+        };
+        assert_eq!(relay.stream_bytes(&id, 4).await, 4);
+
+        let mut slowest_reply = Duration::ZERO;
+        let mut slowest_request = Duration::ZERO;
+        for _ in 0..10 {
+            let start = std::time::Instant::now();
+            for byte in [1u8, 2] {
+                relay
+                    .send(TunnelMessage::StreamData {
+                        id: id.clone(),
+                        data: vec![byte; 100],
+                    })
+                    .await;
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            let mut reply = [0u8; 200];
+            tokio::time::timeout(Duration::from_secs(5), client.read_exact(&mut reply))
+                .await
+                .expect("the split reply never fully arrived")
+                .unwrap();
+            slowest_reply = slowest_reply.max(start.elapsed());
+
+            let start = std::time::Instant::now();
+            for byte in [3u8, 4] {
+                client.write_all(&[byte; 100]).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            let mut received = 0;
+            while received < 200 {
+                if let TunnelMessage::StreamData { data, .. } = relay.recv().await {
+                    received += data.len();
+                }
+            }
+            slowest_request = slowest_request.max(start.elapsed());
+        }
+
+        assert!(
+            slowest_reply < Duration::from_millis(35)
+                && slowest_request < Duration::from_millis(35),
+            "the slowest split reply took {slowest_reply:?} and the slowest request {slowest_request:?}"
+        );
         relay.stop();
     }
 

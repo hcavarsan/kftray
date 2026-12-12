@@ -235,6 +235,7 @@ impl WebSocketTunnelServer {
                         Ok((stream, addr)) => {
                             info!("WebSocket connection from {}", addr);
                             backoff_ms = 10;
+                            let _ = stream.set_nodelay(true);
                             let tunnel = self.tunnel.clone();
                             tokio::spawn(async move {
                                 if let Err(e) = Self::handle_tunnel_connection(tunnel, stream).await {
