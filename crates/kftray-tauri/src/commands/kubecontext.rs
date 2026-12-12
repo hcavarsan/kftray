@@ -8,7 +8,6 @@ use k8s_openapi::api::core::v1::{
 };
 use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
 use kftray_commons::config_model::Config;
-use kftray_portforward::kube::client::create_client_with_specific_context;
 use kftray_portforward::kube::models::{
     KubeContextInfo,
     KubeNamespaceInfo,
@@ -17,6 +16,10 @@ use kftray_portforward::kube::models::{
     PodInfo,
 };
 use kftray_portforward::kube::retrieve_service_configs;
+use kftray_portforward::kube::shared_client::{
+    SHARED_CLIENT_MANAGER,
+    ServiceClientKey,
+};
 use kube::Resource;
 use kube::{
     ResourceExt,
@@ -26,6 +29,19 @@ use kube::{
     },
 };
 use log::info;
+
+async fn context_client(
+    kubeconfig: Option<String>, context_name: &str,
+) -> Result<kube::Client, String> {
+    SHARED_CLIENT_MANAGER
+        .get_connection(ServiceClientKey {
+            context_name: Some(context_name.to_string()),
+            kubeconfig_path: kubeconfig,
+        })
+        .await
+        .map(|connection| connection.client.clone())
+        .map_err(|err| format!("Failed to create client for context '{context_name}': {err}"))
+}
 
 #[tauri::command]
 pub async fn list_kube_contexts(
@@ -44,11 +60,9 @@ pub async fn list_pods(
         return Err("Namespace parameter cannot be empty".to_string());
     }
 
-    let connection = create_client_with_specific_context(kubeconfig, context_name)
-        .await
-        .map_err(|err| format!("Failed to create client for context '{context_name}': {err}"))?;
+    let client = context_client(kubeconfig, context_name).await?;
 
-    let api: Api<Pod> = Api::namespaced(connection.client, namespace);
+    let api: Api<Pod> = Api::namespaced(client, namespace);
 
     let pod_list = api
         .list(&ListParams::default())
@@ -75,11 +89,9 @@ pub async fn list_pods(
 pub async fn list_namespaces(
     context_name: &str, kubeconfig: Option<String>,
 ) -> Result<Vec<KubeNamespaceInfo>, String> {
-    let connection = create_client_with_specific_context(kubeconfig, context_name)
-        .await
-        .map_err(|err| format!("Failed to create client for context '{context_name}': {err}"))?;
+    let client = context_client(kubeconfig, context_name).await?;
 
-    let api: Api<Namespace> = Api::all(connection.client);
+    let api: Api<Namespace> = Api::all(client);
 
     let ns_list = api
         .list(&ListParams::default())
@@ -102,11 +114,9 @@ pub async fn list_services(
         return Err("Namespace parameter cannot be empty".to_string());
     }
 
-    let connection = create_client_with_specific_context(kubeconfig, context_name)
-        .await
-        .map_err(|err| format!("Failed to create client for context '{context_name}': {err}"))?;
+    let client = context_client(kubeconfig, context_name).await?;
 
-    let api: Api<Service> = Api::namespaced(connection.client, namespace);
+    let api: Api<Service> = Api::namespaced(client, namespace);
 
     let svc_list = api
         .list(&ListParams::default())
@@ -125,12 +135,10 @@ pub async fn list_services(
 pub async fn list_ports(
     context_name: &str, namespace: &str, service_name: &str, kubeconfig: Option<String>,
 ) -> Result<Vec<KubeServicePortInfo>, String> {
-    let connection = create_client_with_specific_context(kubeconfig, context_name)
-        .await
-        .map_err(|err| format!("Failed to create client for context '{context_name}': {err}"))?;
+    let client = context_client(kubeconfig, context_name).await?;
 
-    let api_svc: Api<Service> = Api::namespaced(connection.client.clone(), namespace);
-    let api_pod: Api<Pod> = Api::namespaced(connection.client, namespace);
+    let api_svc: Api<Service> = Api::namespaced(client.clone(), namespace);
+    let api_pod: Api<Pod> = Api::namespaced(client, namespace);
 
     match api_svc.get(service_name).await {
         Ok(service) => {
@@ -499,6 +507,13 @@ mod tests {
     }
 
     async fn serve_fake_kube_api(pods: Vec<serde_json::Value>) -> std::net::SocketAddr {
+        serve_counting_fake_kube_api(pods, Default::default()).await
+    }
+
+    async fn serve_counting_fake_kube_api(
+        pods: Vec<serde_json::Value>,
+        version_probes: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) -> std::net::SocketAddr {
         use tokio::io::{
             AsyncReadExt,
             AsyncWriteExt,
@@ -509,12 +524,14 @@ mod tests {
         tokio::spawn(async move {
             while let Ok((mut socket, _)) = listener.accept().await {
                 let pods = pods.clone();
+                let version_probes = version_probes.clone();
                 tokio::spawn(async move {
                     let mut buf = vec![0u8; 8192];
                     let n = socket.read(&mut buf).await.unwrap_or(0);
                     let request = String::from_utf8_lossy(&buf[..n]);
                     let line = request.lines().next().unwrap_or_default();
                     let response = if line.contains("/version") {
+                        version_probes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                         kube_response(
                             "200 OK",
                             serde_json::json!({
@@ -530,6 +547,22 @@ mod tests {
                             serde_json::json!({
                                 "apiVersion": "v1", "kind": "PodList",
                                 "metadata": {"resourceVersion": "1"}, "items": pods
+                            }),
+                        )
+                    } else if line.contains("/services") && !line.contains("/services/") {
+                        kube_response(
+                            "200 OK",
+                            serde_json::json!({
+                                "apiVersion": "v1", "kind": "ServiceList",
+                                "metadata": {"resourceVersion": "1"}, "items": []
+                            }),
+                        )
+                    } else if line.contains("/namespaces") && !line.contains("/namespaces/") {
+                        kube_response(
+                            "200 OK",
+                            serde_json::json!({
+                                "apiVersion": "v1", "kind": "NamespaceList",
+                                "metadata": {"resourceVersion": "1"}, "items": []
                             }),
                         )
                     } else {
@@ -587,5 +620,42 @@ mod tests {
                 (Some("metrics".to_string()), Some(IntOrString::Int(9090))),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn repeated_lists_reuse_one_client_per_context() {
+        let _db = kftray_commons::test_utils::test_db().await;
+        kftray_portforward::ssl::ensure_crypto_provider_installed();
+
+        let version_probes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let addr = serve_counting_fake_kube_api(
+            vec![pod_json("web-1", &[("http", 8080)])],
+            version_probes.clone(),
+        )
+        .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let kubeconfig = dir.path().join("config");
+        std::fs::write(
+            &kubeconfig,
+            format!(
+                "apiVersion: v1\nkind: Config\nclusters:\n- name: c\n  cluster:\n    server: http://{addr}\nusers:\n- name: u\n  user: {{}}\ncontexts:\n- name: ctx\n  context:\n    cluster: c\n    user: u\n    namespace: ns\ncurrent-context: ctx\n"
+            ),
+        )
+        .unwrap();
+        let kubeconfig = Some(kubeconfig.to_string_lossy().into_owned());
+
+        for _ in 0..2 {
+            list_namespaces("ctx", kubeconfig.clone()).await.unwrap();
+            list_services("ctx", "ns", kubeconfig.clone())
+                .await
+                .unwrap();
+            list_pods("ctx", "ns", kubeconfig.clone()).await.unwrap();
+            list_ports("ctx", "ns", "app=web", kubeconfig.clone())
+                .await
+                .unwrap();
+        }
+
+        assert_eq!(version_probes.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }
