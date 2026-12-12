@@ -8,7 +8,10 @@ use std::collections::{
     HashSet,
     VecDeque,
 };
-use std::io;
+use std::io::{
+    self,
+    Write,
+};
 use std::sync::Arc;
 use std::sync::atomic::{
     AtomicBool,
@@ -576,7 +579,7 @@ impl App {
         let reports = self.take_shutdown_reports();
         for report in &reports {
             log::error!("{report}");
-            eprintln!("{report}");
+            let _ = writeln!(io::stderr(), "{report}");
         }
         (reports, detached_ids)
     }

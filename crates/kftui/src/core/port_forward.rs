@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::io::Write;
 use std::time::Duration;
 
 use kftray_commons::models::config_model::Config;
@@ -141,7 +142,7 @@ pub async fn shutdown_port_forwarding(app: &mut App, mode: DatabaseMode) -> Vec<
                 if response.status != 0 {
                     let message = format!("Error stopping port forward: {:?}", response.stderr);
                     error!("{message}");
-                    eprintln!("{message}");
+                    let _ = writeln!(std::io::stderr(), "{message}");
                     failures.push(message);
                 }
             }
@@ -152,7 +153,7 @@ pub async fn shutdown_port_forwarding(app: &mut App, mode: DatabaseMode) -> Vec<
                      stop"
                 );
                 error!("{message}");
-                eprintln!("{message}");
+                let _ = writeln!(std::io::stderr(), "{message}");
                 failures.push(message);
                 unfinished_ids.extend(unfinished);
             }
@@ -160,7 +161,7 @@ pub async fn shutdown_port_forwarding(app: &mut App, mode: DatabaseMode) -> Vec<
         Err(error) => {
             let message = format!("Failed to stop port forwards: {error}");
             error!("{message}");
-            eprintln!("{message}");
+            let _ = writeln!(std::io::stderr(), "{message}");
             failures.push(message);
         }
     }
@@ -182,13 +183,13 @@ pub async fn shutdown_port_forwarding(app: &mut App, mode: DatabaseMode) -> Vec<
              running and are retried on the next stop"
         );
         error!("{message}");
-        eprintln!("{message}");
+        let _ = writeln!(std::io::stderr(), "{message}");
         failures.push(message);
     }
     if let Err(error) = cleanup_result {
         let message = format!("Failed to clean up configuration states: {error}");
         error!("{message}");
-        eprintln!("{message}");
+        let _ = writeln!(std::io::stderr(), "{message}");
         failures.push(message);
     }
 

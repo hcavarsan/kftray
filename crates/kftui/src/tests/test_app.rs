@@ -819,4 +819,28 @@ mod tests {
             .collect();
         assert_eq!(flags, vec![Some(true), Some(false), Some(false)]);
     }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sigterm_and_sighup_end_the_frame_loop_like_ctrl_c() {
+        use crate::tui::app::{
+            next_frame,
+            stop_signals,
+        };
+
+        for signal in [libc::SIGTERM, libc::SIGHUP] {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(3600));
+            interval.tick().await;
+            let mut signals = stop_signals();
+            unsafe {
+                libc::raise(signal);
+            }
+            let stopped = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                next_frame(&mut interval, &mut signals),
+            )
+            .await;
+            assert_eq!(stopped, Ok(true), "signal {signal} did not end the loop");
+        }
+    }
 }
