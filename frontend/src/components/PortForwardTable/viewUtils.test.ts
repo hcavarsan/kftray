@@ -3,10 +3,32 @@ import { describe, expect, it } from 'vitest'
 import { makeConfig } from '@/components/Main/testFixtures'
 
 import {
+  configMatchesSearch,
   toggleFilterAny,
   toggleFilterValue,
   visibleSelection,
 } from './viewUtils'
+
+describe('configMatchesSearch', () => {
+  const config = {
+    ...makeConfig(1),
+    alias: 'api-prod',
+    service: 'orders',
+    namespace: 'shop',
+    remote_port: 9090,
+  }
+
+  it.each(['Orders', 'shop', '9090', 'api-prod'])(
+    'finds a forward by %s',
+    search => {
+      expect(configMatchesSearch(config, search)).toBe(true)
+    },
+  )
+
+  it('hides a forward no field matches', () => {
+    expect(configMatchesSearch(config, 'billing')).toBe(false)
+  })
+})
 
 describe('visibleSelection', () => {
   it('drops selected configs that the search or a filter hides', () => {
