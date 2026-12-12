@@ -1,5 +1,8 @@
 use std::collections::VecDeque;
-use std::io;
+use std::io::{
+    self,
+    Write,
+};
 
 use crossterm::{
     execute,
@@ -121,7 +124,8 @@ pub async fn run_tui(
     .into_iter()
     .find_map(Result::err);
 
-    println!(
+    let _ = writeln!(
+        io::stdout(),
         "Stopping port forwards, this may take up to {}s…",
         CLEANUP_RECONCILE_TIMEOUT.as_secs() * 3
     );
@@ -171,6 +175,7 @@ where
     std::io::Error: From<B::Error>,
 {
     let mut interval = time::interval(Duration::from_millis(100));
+    let mut stop_signals = stop_signals();
 
     loop {
         let configs = read_configs_with_mode(mode).await.unwrap_or_default();
@@ -234,9 +239,62 @@ where
             break;
         }
 
-        interval.tick().await;
+        if next_frame(&mut interval, &mut stop_signals).await {
+            app.should_quit = true;
+            break;
+        }
     }
     Ok(())
+}
+
+#[cfg(unix)]
+pub(crate) type StopSignals = [Option<tokio::signal::unix::Signal>; 2];
+
+#[cfg(unix)]
+pub(crate) fn stop_signals() -> StopSignals {
+    use tokio::signal::unix::{
+        SignalKind,
+        signal,
+    };
+
+    [SignalKind::terminate(), SignalKind::hangup()].map(|kind| {
+        signal(kind)
+            .map_err(|e| error!("Failed to install {kind:?} handler: {e}"))
+            .ok()
+    })
+}
+
+#[cfg(unix)]
+pub(crate) async fn next_frame(interval: &mut time::Interval, signals: &mut StopSignals) -> bool {
+    async fn received(signal: &mut Option<tokio::signal::unix::Signal>) {
+        if let Some(signal) = signal
+            && signal.recv().await.is_some()
+        {
+            return;
+        }
+        std::future::pending::<()>().await
+    }
+
+    let [terminate, hangup] = signals;
+    tokio::select! {
+        _ = interval.tick() => false,
+        () = received(terminate) => true,
+        () = received(hangup) => true,
+    }
+}
+
+#[cfg(not(unix))]
+pub(crate) struct StopSignals;
+
+#[cfg(not(unix))]
+pub(crate) fn stop_signals() -> StopSignals {
+    StopSignals
+}
+
+#[cfg(not(unix))]
+pub(crate) async fn next_frame(interval: &mut time::Interval, _signals: &mut StopSignals) -> bool {
+    interval.tick().await;
+    false
 }
 
 #[cfg(test)]
