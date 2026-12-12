@@ -9,6 +9,7 @@ import type { RunForwardCommand } from './useForwardCommand'
 import type { PendingActions } from './usePendingActions'
 
 const FREE_PORT_TOAST_DURATION = 10000
+const FAILURE_TOAST_DURATION = 6000
 const ALREADY_RUNNING = /already (running|in progress)/i
 
 export interface ToggleDeps {
@@ -122,7 +123,7 @@ export async function executeToggle(
                 action === 'starting'
                   ? 'Error starting port forwarding'
                   : 'Error stopping port forwarding',
-              duration: 1000,
+              duration: FAILURE_TOAST_DURATION,
             },
           })
         } else {

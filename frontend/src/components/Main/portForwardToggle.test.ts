@@ -137,4 +137,26 @@ describe('executeToggle', () => {
 
     expect(runForwardCommand).toHaveBeenCalledTimes(2)
   })
+
+  it.each(['starting', 'stopping'] as const)(
+    'keeps the reason a forward failed when %s on screen long enough to read',
+    async action => {
+      const { deps, preflights, runForwardCommand } = setup()
+      runForwardCommand.mockRejectedValue(
+        new Error(
+          "No ready pod found for service 'api' in namespace 'default'",
+        ),
+      )
+
+      const toggle = executeToggle(deps, makeConfig(1), action)
+      for (const preflight of preflights) {
+        preflight.resolve(true)
+      }
+      await flushPromises()
+      await toggle
+
+      const meta = vi.mocked(showErrorToast).mock.calls[0]?.[1]
+      expect(meta?.errorToast?.duration).toBeGreaterThanOrEqual(6000)
+    },
+  )
 })
