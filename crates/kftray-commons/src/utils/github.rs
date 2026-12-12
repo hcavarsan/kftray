@@ -514,11 +514,9 @@ fn redact_token(text: &str, token: Option<&str>) -> String {
 
 /// Clear existing configurations from database
 async fn clear_existing_configs_with_pool(pool: &SqlitePool) -> Result<(), sqlx::Error> {
-    let mut conn = pool.acquire().await?;
-    sqlx::query("DELETE FROM configs")
-        .execute(&mut *conn)
-        .await?;
-    Ok(())
+    crate::utils::config::delete_all_configs_with_pool(pool)
+        .await
+        .map_err(|e| sqlx::Error::Protocol(e.to_string()))
 }
 
 pub async fn clear_existing_configs() -> Result<(), sqlx::Error> {
@@ -656,6 +654,37 @@ mod tests {
 
         let result = clear_existing_configs_with_pool(&pool).await;
         assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn clear_existing_configs_drops_shortcut_targets_before_ids_are_reused() {
+        let _db = crate::test_utils::test_db().await;
+        let pool = setup_test_db().await;
+        let old_id = insert_config_with_pool(Config::default(), &pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO shortcuts (name, shortcut_key, action_type, action_data)
+             VALUES ('old toggle', 'Ctrl+Shift+F1', 'toggle_port_forward', ?1)",
+        )
+        .bind(format!(r#"{{"config_ids":[{old_id}]}}"#))
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        clear_existing_configs_with_pool(&pool).await.unwrap();
+        let new_id = insert_config_with_pool(Config::default(), &pool)
+            .await
+            .unwrap();
+        assert_eq!(new_id, old_id);
+
+        let shortcut =
+            sqlx::query_scalar::<_, String>("SELECT action_data FROM shortcuts WHERE name = ?1")
+                .bind("old toggle")
+                .fetch_optional(&pool)
+                .await
+                .unwrap();
+        assert_eq!(shortcut, None);
     }
 
     #[tokio::test]

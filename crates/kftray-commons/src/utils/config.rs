@@ -114,11 +114,13 @@ pub async fn delete_configs(ids: Vec<i64>) -> Result<(), String> {
 }
 
 pub async fn delete_all_configs_with_pool(pool: &SqlitePool) -> Result<(), DbError> {
-    let mut conn = pool.acquire().await?;
-    sqlx::query("DELETE FROM configs")
-        .execute(&mut *conn)
+    let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let ids: Vec<i64> = sqlx::query_scalar("SELECT id FROM configs")
+        .fetch_all(&mut *transaction)
         .await
         .map_err(|e| DbError::QueryFailed(format!("Failed to delete all configs: {e}")))?;
+    delete_configs_on(&mut transaction, &ids).await?;
+    transaction.commit().await?;
     Ok(())
 }
 
