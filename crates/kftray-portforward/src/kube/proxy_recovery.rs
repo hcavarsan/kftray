@@ -1992,4 +1992,44 @@ mod tests {
         assert_eq!(rebind, Ok(()));
         assert!(start.is_ok(), "{start:?}");
     }
+
+    #[tokio::test]
+    async fn deleting_a_config_whose_proxy_recovery_is_retrying_is_refused() {
+        let _db = kftray_commons::test_utils::test_db().await;
+        let _lock = crate::port_forward::PROCESS_TEST_MUTEX.lock().await;
+        let id = 410_133;
+        let manager = Arc::new(ProxyRecoveryManager::new(
+            Config {
+                id: Some(id),
+                ..Config::default()
+            },
+            ProxyType::BarePod,
+            DatabaseMode::Memory,
+            false,
+            "http://127.0.0.1:1/".to_string(),
+        ));
+        *manager.state.write().await = RecoveryState::Retrying {
+            attempt: 1,
+            last_error: "relay pod died".to_string(),
+        };
+        RECOVERY_MANAGERS.insert(id, manager);
+
+        let deleted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let marker = Arc::clone(&deleted);
+        let result =
+            crate::kube::stop::delete_configs_if_idle(&[id], DatabaseMode::Memory, || async move {
+                marker.store(true, std::sync::atomic::Ordering::Relaxed);
+                Ok(())
+            })
+            .await;
+        RECOVERY_MANAGERS.remove(&id);
+
+        assert_eq!(
+            result,
+            Err(format!(
+                "Stop these configurations before deleting them: {id}"
+            ))
+        );
+        assert!(!deleted.load(std::sync::atomic::Ordering::Relaxed));
+    }
 }
