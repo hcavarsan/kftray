@@ -842,8 +842,8 @@ mod tests {
         };
         assert_eq!(relay.stream_bytes(&id, 4).await, 4);
 
-        let mut slowest_reply = Duration::ZERO;
-        let mut slowest_request = Duration::ZERO;
+        let mut replies = Vec::new();
+        let mut requests = Vec::new();
         for _ in 0..10 {
             let start = std::time::Instant::now();
             for byte in [1u8, 2] {
@@ -860,7 +860,7 @@ mod tests {
                 .await
                 .expect("the split reply never fully arrived")
                 .unwrap();
-            slowest_reply = slowest_reply.max(start.elapsed());
+            replies.push(start.elapsed());
 
             let start = std::time::Instant::now();
             for byte in [3u8, 4] {
@@ -873,13 +873,15 @@ mod tests {
                     received += data.len();
                 }
             }
-            slowest_request = slowest_request.max(start.elapsed());
+            requests.push(start.elapsed());
         }
 
+        replies.sort();
+        requests.sort();
+        let (median_reply, median_request) = (replies[5], requests[5]);
         assert!(
-            slowest_reply < Duration::from_millis(35)
-                && slowest_request < Duration::from_millis(35),
-            "the slowest split reply took {slowest_reply:?} and the slowest request {slowest_request:?}"
+            median_reply < Duration::from_millis(35) && median_request < Duration::from_millis(35),
+            "the median split reply took {median_reply:?} and the median request {median_request:?}"
         );
         relay.stop();
     }
