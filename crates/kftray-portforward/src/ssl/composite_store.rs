@@ -151,3 +151,90 @@ impl CompositeCredential {
         Ok(value)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use keyring_core::mock;
+
+    use super::*;
+
+    fn stores() -> (
+        Arc<CredentialStore>,
+        Arc<CredentialStore>,
+        LinuxCompositeStore,
+    ) {
+        let primary: Arc<CredentialStore> = mock::Store::new().unwrap();
+        let fallback: Arc<CredentialStore> = mock::Store::new().unwrap();
+        let composite = LinuxCompositeStore {
+            primary: primary.clone(),
+            fallback: Some(fallback.clone()),
+        };
+        (primary, fallback, composite)
+    }
+
+    #[test]
+    fn a_vault_only_in_keyutils_is_read_and_copied_to_secret_service() {
+        let (primary, fallback, composite) = stores();
+        fallback
+            .build("kftray", "vault", None)
+            .unwrap()
+            .set_password("legacy")
+            .unwrap();
+        let entry = composite.build("kftray", "vault", None).unwrap();
+        assert_eq!(entry.get_password().unwrap(), "legacy");
+        let copied = primary
+            .build("kftray", "vault", None)
+            .unwrap()
+            .get_password();
+        assert_eq!(copied.unwrap(), "legacy");
+    }
+
+    #[test]
+    fn secret_service_wins_over_keyutils() {
+        let (primary, fallback, composite) = stores();
+        primary
+            .build("kftray", "vault", None)
+            .unwrap()
+            .set_password("new")
+            .unwrap();
+        fallback
+            .build("kftray", "vault", None)
+            .unwrap()
+            .set_password("old")
+            .unwrap();
+        let entry = composite.build("kftray", "vault", None).unwrap();
+        assert_eq!(entry.get_password().unwrap(), "new");
+    }
+
+    #[test]
+    fn deleting_a_vault_only_in_keyutils_succeeds_and_removes_it() {
+        let (_primary, fallback, composite) = stores();
+        let legacy = fallback.build("kftray", "vault", None).unwrap();
+        legacy.set_password("legacy").unwrap();
+        let entry = composite.build("kftray", "vault", None).unwrap();
+        entry.delete_credential().unwrap();
+        assert!(matches!(legacy.get_password(), Err(Error::NoEntry)));
+    }
+
+    #[test]
+    fn a_secret_service_failure_is_not_answered_from_keyutils() {
+        let (primary, fallback, composite) = stores();
+        let current = primary.build("kftray", "vault", None).unwrap();
+        current.set_password("new").unwrap();
+        fallback
+            .build("kftray", "vault", None)
+            .unwrap()
+            .set_password("old")
+            .unwrap();
+        let cred: &mock::Cred = current.as_any().downcast_ref().unwrap();
+        cred.set_error(Error::NoStorageAccess(Box::new(std::io::Error::other(
+            "locked",
+        ))));
+        let entry = composite.build("kftray", "vault", None).unwrap();
+        assert!(matches!(
+            entry.get_password(),
+            Err(Error::NoStorageAccess(_))
+        ));
+        assert_eq!(current.get_password().unwrap(), "new");
+    }
+}
