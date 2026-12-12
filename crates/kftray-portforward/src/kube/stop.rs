@@ -3595,6 +3595,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn deleting_a_config_whose_proxy_is_still_starting_is_refused() {
+        let _db = kftray_commons::test_utils::test_db().await;
+        let _lock = crate::port_forward::PROCESS_TEST_MUTEX.lock().await;
+        let id = 410_132;
+        crate::kube::proxy::STARTING_PROXIES.insert(id, tokio_util::sync::CancellationToken::new());
+
+        let deleted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let marker = std::sync::Arc::clone(&deleted);
+        let result = delete_configs_if_idle(&[id], DatabaseMode::Memory, || async move {
+            marker.store(true, std::sync::atomic::Ordering::Relaxed);
+            Ok(())
+        })
+        .await;
+        crate::kube::proxy::STARTING_PROXIES.remove(&id);
+
+        assert_eq!(
+            result,
+            Err(format!(
+                "Stop these configurations before deleting them: {id}"
+            ))
+        );
+        assert!(!deleted.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    #[tokio::test]
     async fn a_dropped_startup_leaves_its_resources_for_stop_all() {
         let _db = kftray_commons::test_utils::test_db().await;
         let _lock = crate::port_forward::PROCESS_TEST_MUTEX.lock().await;
