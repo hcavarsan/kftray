@@ -716,10 +716,8 @@ jobs:
           rustup toolchain install stable --profile minimal --no-self-update
           rustup default stable
 
-      - name: Install cargo-cyclonedx
-        uses: taiki-e/install-action@86f7a0ffb25f40114606501a311ebcfaf882ea32 # v2.88.0
-        with:
-          tool: cargo-cyclonedx@0.5.9
+      - name: Install sbom-attest
+        run: cargo install sbom-attest --locked --version 0.4.9
 
       - name: Setup mise
         uses: jdx/mise-action@6be3c7ed4c21d4f76b208d351d95aac273ebb76d # v5.2.4
