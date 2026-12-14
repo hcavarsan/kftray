@@ -153,12 +153,12 @@ run = "bash hacks/setup.sh"
 [tasks."sbom:install-tools"]
 description = "Install SBOM tooling"
 run = """
-# Install cargo-cyclonedx if not present
-if ! command -v cargo-cyclonedx > /dev/null 2>&1; then
-  echo "Installing cargo-cyclonedx..."
-  cargo install cargo-cyclonedx --quiet
+# Install sbom-attest if not present
+if ! command -v sbom-attest > /dev/null 2>&1; then
+  echo "Installing sbom-attest..."
+  cargo install sbom-attest --locked --version 0.4.9 --quiet
 else
-  echo "cargo-cyclonedx already installed"
+  echo "sbom-attest already installed"
 fi
 
 SBOMASM_VERSION="2.1.2"
@@ -259,9 +259,7 @@ syft scan dir:frontend \
   -o cyclonedx-json@1.6=sbom-kftray-frontend.cdx.json
 
 echo "Generating SBOM for kftray-tauri backend..."
-cargo cyclonedx --manifest-path crates/kftray-tauri/Cargo.toml --format json --spec-version 1.5 --target all --override-filename sbom-kftray-backend
-mv crates/kftray-tauri/sbom-kftray-backend.json sbom-kftray-backend.cdx.json
-find crates -name "sbom-kftray-backend.json" -delete 2>/dev/null || true
+sbom-attest generate --locked --manifest-path crates/kftray-tauri/Cargo.toml --package kftray-tauri --target all --cdx sbom-kftray-backend.cdx.json
 
 echo "Assembling kftray SBOM..."
 sbomasm assemble \
@@ -293,9 +291,7 @@ VERSION="${VERSION:-local}"
 
 echo "=== Generating SBOM for kftui CLI ==="
 
-cargo cyclonedx --manifest-path crates/kftui/Cargo.toml --format json --spec-version 1.5 --target all --override-filename sbom-kftui
-mv crates/kftui/sbom-kftui.json sbom-kftui.cdx.json
-find crates -name "sbom-kftui.json" -delete 2>/dev/null || true
+sbom-attest generate --locked --manifest-path crates/kftui/Cargo.toml --package kftui --target all --cdx sbom-kftui.cdx.json
 
 echo "Setting component type and adding supplier metadata..."
 jq '.metadata.component.type = "application" | .metadata.supplier = {"name": "KFtray Contributors", "url": ["https://github.com/hcavarsan/kftray"]}' sbom-kftui.cdx.json > sbom-kftui.cdx.json.tmp \
@@ -316,9 +312,7 @@ DOCKER_IMAGE="${DOCKER_IMAGE:-ghcr.io/hcavarsan/kftray-server:latest}"
 echo "=== Generating SBOM for kftray-server Docker image ==="
 
 echo "Generating SBOM for kftray-server Rust crate..."
-cargo cyclonedx --manifest-path crates/kftray-server/Cargo.toml --format json --spec-version 1.5 --target all --override-filename sbom-kftray-server-rust
-mv crates/kftray-server/sbom-kftray-server-rust.json sbom-kftray-server-rust.cdx.json
-find crates -name "sbom-kftray-server-rust.json" -delete 2>/dev/null || true
+sbom-attest generate --locked --manifest-path crates/kftray-server/Cargo.toml --package kftray-server --target all --cdx sbom-kftray-server-rust.cdx.json
 
 echo "Scanning Docker image: $DOCKER_IMAGE"
 syft scan $DOCKER_IMAGE \
