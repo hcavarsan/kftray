@@ -633,4 +633,49 @@ mod tests {
         assert!(!pod_manifest_is_customized());
         assert!(!deployment_manifest_is_customized());
     }
+
+    #[test]
+    fn a_customized_manifest_is_reported_and_survives_the_startup_migration() {
+        let _guard_xdg = EnvVarGuard::remove("XDG_CONFIG_HOME");
+        let _guard_home = EnvVarGuard::remove("HOME");
+
+        let temp_dir = tempdir().unwrap();
+        let _guard_config = EnvVarGuard::set("KFTRAY_CONFIG", temp_dir.path().to_str().unwrap());
+        create_config_dir().unwrap();
+
+        let mut pod = previous_default_pod_manifest();
+        pod["spec"]["nodeSelector"] = json!({"pool": "relay"});
+        let pod = serde_json::to_string_pretty(&pod).unwrap();
+        let proxy =
+            PREVIOUS_DEFAULT_PROXY_DEPLOYMENT.replace(r#""replicas": 1"#, r#""replicas": 2"#);
+        let expose =
+            PREVIOUS_DEFAULT_EXPOSE_DEPLOYMENT.replace(r#""replicas": 1"#, r#""replicas": 2"#);
+        assert_ne!(proxy, PREVIOUS_DEFAULT_PROXY_DEPLOYMENT);
+        assert_ne!(expose, PREVIOUS_DEFAULT_EXPOSE_DEPLOYMENT);
+
+        let pod_path = get_pod_manifest_path().unwrap();
+        let proxy_path = get_proxy_deployment_manifest_path().unwrap();
+        let expose_path = get_expose_deployment_manifest_path().unwrap();
+        std::fs::write(&pod_path, &pod).unwrap();
+        std::fs::write(&proxy_path, &proxy).unwrap();
+        std::fs::write(&expose_path, &expose).unwrap();
+
+        assert!(pod_manifest_is_customized());
+        assert!(deployment_manifest_is_customized());
+
+        migrate_pod_manifest_if_previous_default().unwrap();
+        migrate_proxy_deployment_manifest_if_previous_default().unwrap();
+        migrate_expose_deployment_manifest_if_previous_default().unwrap();
+
+        assert_eq!(std::fs::read_to_string(&pod_path).unwrap(), pod);
+        assert_eq!(std::fs::read_to_string(&proxy_path).unwrap(), proxy);
+        assert_eq!(std::fs::read_to_string(&expose_path).unwrap(), expose);
+        assert!(pod_manifest_is_customized());
+        assert!(deployment_manifest_is_customized());
+
+        std::fs::write(&pod_path, "{").unwrap();
+        assert!(pod_manifest_is_customized());
+        std::fs::remove_file(&pod_path).unwrap();
+        assert!(!pod_manifest_is_customized());
+    }
 }
