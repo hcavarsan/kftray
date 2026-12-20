@@ -34,7 +34,7 @@
   },
   "devDependencies": {
     "@codecov/vite-plugin": "2.0.1",
-    "@sentry/cli": "^3.8.2",
+    "@sentry/cli": "^4.0.0",
     "@tauri-apps/cli": "2.12.1",
     "@types/node": "^26.6.6",
     "@types/react": "^19.3.0",
