@@ -351,6 +351,9 @@ pub struct App {
     pub selected_row_running: usize,
     pub active_table: ActiveTable,
     pub import_export_message: Option<String>,
+    /// Set by a key press and opened by the event loop, which owns the terminal
+    /// that an editor needs.
+    pub http_log_to_open: Option<std::path::PathBuf>,
     pub input_buffer: String,
     pub selected_file_path: Option<std::path::PathBuf>,
     pub file_content: Option<String>,
@@ -474,6 +477,7 @@ impl App {
             selected_rows_stopped: HashSet::new(),
             selected_rows_running: HashSet::new(),
             import_export_message: None,
+            http_log_to_open: None,
             input_buffer: String::new(),
             selected_file_path: None,
             file_content: None,
@@ -2681,11 +2685,8 @@ async fn handle_open_http_logs(app: &mut App, _mode: DatabaseMode) -> io::Result
         if let (Some(id), Some(port)) = (config_id, local_port) {
             let log_file_name = format!("{}_{}.http", id, port);
 
-            match open_http_log_file(&log_file_name).await {
-                Ok(()) => {
-                    app.import_export_message =
-                        Some(format!("Opened HTTP log file: {}", log_file_name));
-                }
+            match find_http_log_file(&log_file_name) {
+                Ok(path) => app.http_log_to_open = Some(path),
                 Err(err) => {
                     app.error_message = Some(format!("Failed to open HTTP log file: {}", err));
                     app.state = AppState::ShowErrorPopup;
@@ -2703,14 +2704,10 @@ async fn handle_open_http_logs(app: &mut App, _mode: DatabaseMode) -> io::Result
     Ok(())
 }
 
-async fn open_http_log_file(log_file_name: &str) -> Result<(), String> {
-    use std::env;
-    use std::process::Command;
-
-    let log_folder_path = kftray_commons::utils::config_dir::get_log_folder_path()
-        .map_err(|e| format!("Failed to get log folder path: {e}"))?;
-
-    let log_file_path = log_folder_path.join(log_file_name);
+fn find_http_log_file(log_file_name: &str) -> Result<std::path::PathBuf, String> {
+    let log_file_path = kftray_commons::utils::config_dir::get_log_folder_path()
+        .map_err(|e| format!("Failed to get log folder path: {e}"))?
+        .join(log_file_name);
 
     if !log_file_path.exists() {
         return Err(format!(
@@ -2718,47 +2715,7 @@ async fn open_http_log_file(log_file_name: &str) -> Result<(), String> {
             log_file_path.display()
         ));
     }
-
-    let file_path_str = log_file_path.to_str().ok_or("Invalid UTF-8 in file path")?;
-
-    if let Ok(editor) = env::var("EDITOR")
-        && Command::new(&editor).arg(file_path_str).spawn().is_ok()
-    {
-        return Ok(());
-    }
-
-    if let Ok(visual) = env::var("VISUAL")
-        && Command::new(&visual).arg(file_path_str).spawn().is_ok()
-    {
-        return Ok(());
-    }
-
-    #[cfg(target_os = "macos")]
-    {
-        if Command::new("open")
-            .args(["-t", file_path_str])
-            .spawn()
-            .is_ok()
-        {
-            return Ok(());
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    {
-        if Command::new("xdg-open").arg(file_path_str).spawn().is_ok() {
-            return Ok(());
-        }
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        if Command::new("notepad").arg(file_path_str).spawn().is_ok() {
-            return Ok(());
-        }
-    }
-
-    Err("Failed to open file with any available editor".to_string())
+    Ok(log_file_path)
 }
 
 pub async fn handle_http_logs_config_input(

@@ -30,6 +30,7 @@ use tokio::time::{
 
 use crate::cli::watch::DiscoveryWatch;
 use crate::logging::LoggerState;
+use crate::tui::editor::open_http_log_file;
 use crate::tui::input::{
     App,
     AppState,
@@ -232,6 +233,10 @@ where
 
         if handle_input(app, mode).await? {
             break;
+        }
+
+        if let Some(path) = app.http_log_to_open.take() {
+            open_http_log_file(terminal, app, &path).await?;
         }
 
         interval.tick().await;
